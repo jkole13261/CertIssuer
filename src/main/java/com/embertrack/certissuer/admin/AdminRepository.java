@@ -20,14 +20,24 @@ public final class AdminRepository {
 
     public record CourseSettings(long courseId, String title, BigDecimal hours, String instructor,
                                  String cycle, int expirationMonths, boolean onlineOnly,
-                                 Long inPersonAssignmentId, BigDecimal minimumScore) {}
+                                 Long inPersonAssignmentId, BigDecimal minimumScore,
+                                 String contentSummary, String trainerName, String trainerQualifications) {
+        public CourseSettings(long courseId, String title, BigDecimal hours, String instructor,
+                              String cycle, int expirationMonths, boolean onlineOnly,
+                              Long inPersonAssignmentId, BigDecimal minimumScore) {
+            this(courseId, title, hours, instructor, cycle, expirationMonths, onlineOnly,
+                    inPersonAssignmentId, minimumScore, "", "", "");
+        }
+    }
     public record SessionDate(long studentId, LocalDate date, String enteredBy, java.time.Instant enteredAt) {}
     public record AuditEntry(String action, Long courseId, String details, String changedBy,
                              java.time.Instant changedAt) {}
+    public record Attendee(long studentId, String name, String jobTitle, String result) {}
 
     public CourseSettings getSettings(long courseId) throws SQLException {
         String sql = "SELECT certificate_title, hours, instructor_name, training_cycle, expiration_months, "
-                + "online_only, in_person_assignment_id, minimum_score FROM admin_course_settings WHERE course_id=?";
+                + "online_only, in_person_assignment_id, minimum_score, content_summary, trainer_name, "
+                + "trainer_qualifications FROM admin_course_settings WHERE course_id=?";
         try (Connection connection = dataSource.getConnection();
              PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setLong(1, courseId);
@@ -38,7 +48,8 @@ public final class AdminRepository {
                 return new CourseSettings(courseId, rs.getString("certificate_title"), rs.getBigDecimal("hours"),
                         rs.getString("instructor_name"), rs.getString("training_cycle"),
                         rs.getInt("expiration_months"), rs.getBoolean("online_only"), assignmentId,
-                        rs.getBigDecimal("minimum_score"));
+                        rs.getBigDecimal("minimum_score"), rs.getString("content_summary"),
+                        rs.getString("trainer_name"), rs.getString("trainer_qualifications"));
             }
         }
     }
@@ -46,11 +57,14 @@ public final class AdminRepository {
     public void saveSettings(CourseSettings settings, String actor) throws SQLException {
         String sql = "INSERT INTO admin_course_settings (course_id, certificate_title, hours, instructor_name, "
                 + "training_cycle, expiration_months, online_only, in_person_assignment_id, minimum_score, "
-                + "updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP) "
+                + "content_summary, trainer_name, trainer_qualifications, updated_by, updated_at) "
+                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP) "
                 + "ON DUPLICATE KEY UPDATE certificate_title=VALUES(certificate_title), hours=VALUES(hours), "
                 + "instructor_name=VALUES(instructor_name), training_cycle=VALUES(training_cycle), "
                 + "expiration_months=VALUES(expiration_months), online_only=VALUES(online_only), "
                 + "in_person_assignment_id=VALUES(in_person_assignment_id), minimum_score=VALUES(minimum_score), "
+                + "content_summary=VALUES(content_summary), trainer_name=VALUES(trainer_name), "
+                + "trainer_qualifications=VALUES(trainer_qualifications), "
                 + "updated_by=VALUES(updated_by), updated_at=CURRENT_TIMESTAMP";
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
@@ -66,7 +80,10 @@ public final class AdminRepository {
                     if (settings.inPersonAssignmentId() == null) statement.setNull(8, java.sql.Types.BIGINT);
                     else statement.setLong(8, settings.inPersonAssignmentId());
                     statement.setBigDecimal(9, settings.minimumScore());
-                    statement.setString(10, actor);
+                    statement.setString(10, settings.contentSummary());
+                    statement.setString(11, settings.trainerName());
+                    statement.setString(12, settings.trainerQualifications());
+                    statement.setString(13, actor);
                     statement.executeUpdate();
                 }
                 insertAudit(connection, actor, "course_settings_updated", settings.courseId(),
@@ -102,12 +119,47 @@ public final class AdminRepository {
 
     public void applySessionDate(long courseId, List<Long> studentIds, LocalDate date, String actor)
             throws SQLException {
+        applySessionDate(courseId, studentIds, date, actor, null, null);
+    }
+
+    public void applySessionDate(long courseId, List<Long> studentIds, LocalDate date, String actor,
+                                 String courseName, List<Attendee> attendees) throws SQLException {
         String sql = "INSERT INTO admin_session_dates (course_id, student_id, session_date, entered_by, entered_at) "
                 + "VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP) ON DUPLICATE KEY UPDATE session_date=VALUES(session_date), "
                 + "entered_by=VALUES(entered_by), entered_at=CURRENT_TIMESTAMP";
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             try {
+                if (attendees != null) {
+                    try (PreparedStatement snapshot = connection.prepareStatement(
+                            "INSERT INTO class_sessions (course_id,session_date,course_name,hours,content_summary,"
+                            + "trainer_name,trainer_qualifications) SELECT ?,?,?,COALESCE(s.hours,0),"
+                            + "COALESCE(s.content_summary,''),COALESCE(s.trainer_name,''),"
+                            + "COALESCE(s.trainer_qualifications,'') FROM (SELECT 1) x "
+                            + "LEFT JOIN admin_course_settings s ON s.course_id=? "
+                            + "ON DUPLICATE KEY UPDATE course_id=class_sessions.course_id")) {
+                        snapshot.setLong(1, courseId); snapshot.setDate(2, Date.valueOf(date));
+                        snapshot.setString(3, courseName); snapshot.setLong(4, courseId);
+                        snapshot.executeUpdate();
+                    }
+                    try (PreparedStatement title = connection.prepareStatement(
+                            "INSERT INTO attendee_job_titles (student_id,job_title) VALUES (?,?) "
+                            + "ON DUPLICATE KEY UPDATE job_title=VALUES(job_title)");
+                         PreparedStatement attendee = connection.prepareStatement(
+                            "INSERT INTO class_attendees (course_id,session_date,student_id,student_name,job_title,"
+                            + "in_person_result) VALUES (?,?,?,?,?,?) ON DUPLICATE KEY UPDATE "
+                            + "student_name=VALUES(student_name),job_title=VALUES(job_title),"
+                            + "in_person_result=VALUES(in_person_result)")) {
+                        for (Attendee value : attendees) {
+                            title.setLong(1, value.studentId()); title.setString(2, value.jobTitle()); title.addBatch();
+                            attendee.setLong(1, courseId); attendee.setDate(2, Date.valueOf(date));
+                            attendee.setLong(3, value.studentId()); attendee.setString(4, value.name());
+                            attendee.setString(5, value.jobTitle()); attendee.setString(6, value.result());
+                            attendee.addBatch();
+                        }
+                        title.executeBatch(); attendee.executeBatch();
+                    }
+                }
                 try (PreparedStatement statement = connection.prepareStatement(sql)) {
                     for (long studentId : studentIds) {
                         statement.setLong(1, courseId);
@@ -116,6 +168,7 @@ public final class AdminRepository {
                         statement.setString(4, actor);
                         statement.addBatch();
                     }
+
                     statement.executeBatch();
                 }
                 for (long studentId : studentIds) {
@@ -127,6 +180,24 @@ public final class AdminRepository {
                 rollback(connection, e);
                 throw e;
             }
+        }
+    }
+
+    public java.util.Map<Long, String> jobTitles() throws SQLException {
+        java.util.Map<Long, String> titles = new java.util.HashMap<>();
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement s = c.prepareStatement("SELECT student_id,job_title FROM attendee_job_titles");
+             ResultSet r = s.executeQuery()) {
+            while (r.next()) titles.put(r.getLong(1), r.getString(2));
+        }
+        return titles;
+    }
+
+    public String lastCanvasSuccess() throws SQLException {
+        try (Connection c = dataSource.getConnection(); PreparedStatement s = c.prepareStatement(
+                "SELECT last_success FROM canvas_monitor_status WHERE id=1"); ResultSet r = s.executeQuery()) {
+            if (!r.next() || r.getTimestamp(1) == null) return null;
+            return r.getTimestamp(1).toLocalDateTime().toString();
         }
     }
 
