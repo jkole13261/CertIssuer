@@ -21,6 +21,29 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static org.junit.jupiter.api.Assertions.*;
 
 class CertificatePdfTest {
+    @Test void correctionReplacesOnlyTheTitleAndPreservesTheSnapshot() throws Exception {
+        var branding = new CertificateRepository.Branding("Department", image(), image());
+        var certificate = new CertificateRepository.Certificate("original", 1, 2, "cycle", "Student",
+                "Bloodborne", BigDecimal.TEN, "Instructor", "Department", LocalDate.of(2026, 1, 1),
+                LocalDate.of(2027, 1, 1), null, null, null, false, null);
+        byte[] original = CertificatePdf.render(certificate, branding, false);
+        byte[] corrected = CertificatePdf.correctedTitle(original, "Bloodborne", "Right to Know");
+        try (var pdf = Loader.loadPDF(corrected)) {
+            String text = new PDFTextStripper().getText(pdf);
+            assertTrue(text.contains("Right to Know"));
+            assertFalse(text.contains("Bloodborne"));
+            for (String retained : List.of("Student", "Department", "Instructor", "Hours: 10", "2026-01-01")) {
+                assertTrue(text.contains(retained), retained);
+            }
+        }
+        assertThrows(java.io.IOException.class, () -> CertificatePdf.correctedTitle(original, "Wrong title", "Other"));
+        try (var pdf = Loader.loadPDF(CertificatePdf.correctedTitle(corrected, "Right to Know", "Training"))) {
+            String text = new PDFTextStripper().getText(pdf);
+            assertTrue(text.contains("Training"));
+            assertFalse(text.contains("Right to Know"));
+        }
+    }
+
     @Test void downloadedPdfContainsScannableVerificationLink() throws Exception {
         var branding = new CertificateRepository.Branding("Department", image(), image());
         var certificate = new CertificateRepository.Certificate("original", 1, 2, "cycle", "Student", "Course",
