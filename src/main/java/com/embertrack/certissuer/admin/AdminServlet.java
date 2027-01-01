@@ -127,6 +127,8 @@ public final class AdminServlet extends HttpServlet {
                 revoke(request, response, session);
             } else if ("/reissue".equals(path)) {
                 reissue(request, response, session);
+            } else if ("/correct-title".equals(path)) {
+                correctTitle(request, response, session);
             } else if ("/test-email".equals(path)) {
                 testEmail(request, response, session);
             } else {
@@ -629,7 +631,18 @@ public final class AdminServlet extends HttpServlet {
                     .append("/admin/revoke\"><input type=\"hidden\" name=\"csrf\" value=\"").append(h(session.csrfToken()))
                     .append("\"><input type=\"hidden\" name=\"number\" value=\"").append(h(c.number()))
                     .append("\"><label>Reason <input required maxlength=\"850\" name=\"reason\"></label>"
-                            + "<button type=\"submit\">Revoke</button></form>");
+                            + "<button type=\"submit\">Revoke</button></form>")
+                    .append("<details><summary>Correct course title</summary><p>This revokes the existing certificate "
+                            + "and creates a replacement with a new number and verification link.</p>")
+                    .append("<form method=\"post\" action=\"").append(h(request.getContextPath()))
+                    .append("/admin/correct-title\"><input type=\"hidden\" name=\"csrf\" value=\"")
+                    .append(h(session.csrfToken())).append("\"><input type=\"hidden\" name=\"number\" value=\"")
+                    .append(h(c.number())).append("\"><label>Correct course title "
+                            + "<input required maxlength=\"200\" name=\"title\" value=\"").append(h(c.title()))
+                    .append("\"></label><label>Reason <input required maxlength=\"500\" name=\"reason\"></label>")
+                    .append("<label><input required type=\"checkbox\" name=\"confirm\" value=\"yes\"> "
+                            + "Revoke this certificate and issue its replacement</label>")
+                    .append("<button type=\"submit\">Correct and reissue</button></form></details>");
             else body.append("<form method=\"post\" action=\"").append(h(request.getContextPath()))
                     .append("/admin/reissue\"><input type=\"hidden\" name=\"csrf\" value=\"").append(h(session.csrfToken()))
                     .append("\"><input type=\"hidden\" name=\"number\" value=\"").append(h(c.number()))
@@ -724,6 +737,44 @@ public final class AdminServlet extends HttpServlet {
         } catch (IllegalArgumentException e) {
             page(response, 400, "Invalid reissue", e.getMessage(), request.getContextPath() + "/admin/certificates");
         }
+    }
+
+    private void correctTitle(HttpServletRequest request, HttpServletResponse response,
+                              AdminSessionStore.AdminSession session) throws SQLException, IOException {
+        String number;
+        String title;
+        String reason;
+        try {
+            number = required(request, "number", 36);
+            title = required(request, "title", 200);
+            reason = required(request, "reason", 500);
+            if (!"yes".equals(request.getParameter("confirm")))
+                throw new IllegalArgumentException("Confirm that the original certificate will be revoked.");
+        } catch (IllegalArgumentException e) {
+            page(response, 400, "Invalid correction", e.getMessage(), request.getContextPath() + "/admin/certificates");
+            return;
+        }
+        String replacement;
+        try {
+            replacement = certificates(request).correctTitle(number, title, reason, session.subject());
+        } catch (IllegalArgumentException e) {
+            page(response, 400, "Invalid correction", e.getMessage(), request.getContextPath() + "/admin/certificates");
+            return;
+        } catch (IOException e) {
+            java.util.logging.Logger.getLogger(AdminServlet.class.getName())
+                    .log(java.util.logging.Level.WARNING, "Certificate title correction failed", e);
+            page(response, 500, "Correction failed",
+                    "The stored certificate could not be corrected. No certificate was revoked.",
+                    request.getContextPath() + "/admin/certificates");
+            return;
+        }
+        if (replacement == null) {
+            page(response, 400, "Cannot correct", "The certificate was not found or is already revoked.",
+                    request.getContextPath() + "/admin/certificates");
+            return;
+        }
+        response.sendRedirect(request.getContextPath() + "/admin/certificates?q="
+                + Encode.forUriComponent(replacement));
     }
 
     private void revoke(HttpServletRequest request, HttpServletResponse response, AdminSessionStore.AdminSession session)

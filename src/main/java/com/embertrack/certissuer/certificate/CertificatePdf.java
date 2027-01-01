@@ -4,10 +4,18 @@ import com.google.zxing.BarcodeFormat;
 import com.google.zxing.WriterException;
 import com.google.zxing.qrcode.QRCodeWriter;
 import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.contentstream.operator.Operator;
+import org.apache.pdfbox.cos.COSName;
+import org.apache.pdfbox.cos.COSNumber;
+import org.apache.pdfbox.cos.COSString;
+import org.apache.pdfbox.pdfparser.PDFStreamParser;
+import org.apache.pdfbox.pdfwriter.ContentStreamWriter;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDPageContentStream;
 import org.apache.pdfbox.pdmodel.common.PDRectangle;
+import org.apache.pdfbox.pdmodel.common.PDStream;
+import org.apache.pdfbox.pdmodel.font.PDFont;
 import org.apache.pdfbox.pdmodel.font.PDType0Font;
 import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
 import org.apache.pdfbox.pdmodel.graphics.image.LosslessFactory;
@@ -20,6 +28,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
+import java.util.List;
 
 public final class CertificatePdf {
     private CertificatePdf() {}
@@ -99,6 +109,70 @@ public final class CertificatePdf {
             document.save(bytes);
             return bytes.toByteArray();
         }
+    }
+
+    public static byte[] correctedTitle(byte[] original, String oldTitle, String newTitle) throws IOException {
+        try (PDDocument document = Loader.loadPDF(original);
+             InputStream fontData = CertificatePdf.class.getResourceAsStream("/fonts/DejaVuSans.ttf")) {
+            if (fontData == null) throw new IOException("Certificate font is unavailable");
+            if (document.getNumberOfPages() != 1) throw new IOException("Unsupported certificate format");
+            PDPage page = document.getPage(0);
+            PDFStreamParser parser = new PDFStreamParser(page);
+            List<Object> tokens;
+            try {
+                tokens = parser.parse();
+            } finally {
+                parser.close();
+            }
+            PDFont currentFont = null;
+            boolean titlePosition = false;
+            int matches = 0;
+            // Remove the original text operator rather than leaving a hidden, searchable incorrect title.
+            for (int i = 0; i < tokens.size(); i++) {
+                if (!(tokens.get(i) instanceof Operator op)) continue;
+                if ("BT".equals(op.getName()) || "ET".equals(op.getName())) {
+                    titlePosition = false;
+                } else if ("Tf".equals(op.getName()) && i >= 2 && tokens.get(i - 2) instanceof COSName name) {
+                    currentFont = page.getResources().getFont(name);
+                } else if ("Td".equals(op.getName()) && i >= 2
+                        && tokens.get(i - 1) instanceof COSNumber y) {
+                    titlePosition = Float.compare(y.floatValue(), 337f) == 0;
+                } else if ("Tj".equals(op.getName()) && i >= 1 && titlePosition
+                        && tokens.get(i - 1) instanceof COSString text && currentFont != null
+                        && oldTitle.equals(decode(currentFont, text))) {
+                    tokens.set(i - 1, new COSString(""));
+                    matches++;
+                }
+            }
+            if (matches != 1) throw new IOException("Could not uniquely identify the stored certificate title");
+            PDStream stream = new PDStream(document);
+            try (var output = stream.createOutputStream(COSName.FLATE_DECODE)) {
+                new ContentStreamWriter(output).writeTokens(tokens);
+            }
+            page.setContents(stream);
+            PDType0Font font = PDType0Font.load(document, fontData);
+            try (PDPageContentStream out = new PDPageContentStream(document, page,
+                    PDPageContentStream.AppendMode.APPEND, true, true)) {
+                center(out, font, newTitle, 337, 21, 670);
+            }
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            document.save(bytes);
+            return bytes.toByteArray();
+        } catch (IllegalArgumentException e) {
+            throw new IOException("The corrected title contains unsupported text", e);
+        }
+    }
+
+    private static String decode(PDFont font, COSString value) throws IOException {
+        StringBuilder text = new StringBuilder();
+        try (InputStream input = new ByteArrayInputStream(value.getBytes())) {
+            while (input.available() > 0) {
+                String character = font.toUnicode(font.readCode(input));
+                if (character == null) throw new IOException("Could not decode the stored certificate title");
+                text.append(character);
+            }
+        }
+        return text.toString();
     }
 
     private static void center(PDPageContentStream out, PDType0Font font, String text, float y,

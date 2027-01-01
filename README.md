@@ -62,6 +62,12 @@ requirement, including for in-person training.
 Admins can open an issued certificate's PDF from the Certificates page and
 print it using the browser's PDF viewer. Revoked certificates cannot be opened
 for printing; reissue one first when appropriate.
+If an issued certificate has the wrong course title, use **Correct course
+title** on the Certificates page. Confirm the corrected title and reason: the
+original is revoked and an audited replacement with a new number and
+verification link is created. The remaining certificate details and artwork
+are preserved. Editing course settings alone does not change existing
+certificates.
 
 Back up the database and stop the application before applying the Phase 4
 migration; it backfills random verification codes and changes the certificate

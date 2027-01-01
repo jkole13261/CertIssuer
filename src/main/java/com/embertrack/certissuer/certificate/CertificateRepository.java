@@ -2,6 +2,7 @@ package com.embertrack.certissuer.certificate;
 
 import com.embertrack.certissuer.admin.AdminRepository;
 import javax.sql.DataSource;
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.Date;
@@ -232,6 +233,54 @@ public final class CertificateRepository {
                 c.commit();
                 return true;
             } catch (SQLException e) {
+                try { c.rollback(); } catch (SQLException rollback) { e.addSuppressed(rollback); }
+                throw e;
+            }
+        }
+    }
+
+    public String correctTitle(String number, String title, String reason, String actor)
+            throws SQLException, IOException {
+        try (Connection c = dataSource.getConnection()) {
+            c.setAutoCommit(false);
+            try {
+                long id;
+                long course;
+                String oldTitle;
+                byte[] original;
+                try (PreparedStatement s = c.prepareStatement("SELECT id,course_id,certificate_title,pdf "
+                        + "FROM issued_certificates WHERE certificate_number=? AND revoked_at IS NULL FOR UPDATE")) {
+                    s.setString(1, number);
+                    try (ResultSet r = s.executeQuery()) {
+                        if (!r.next()) { c.rollback(); return null; }
+                        id = r.getLong(1); course = r.getLong(2); oldTitle = r.getString(3); original = r.getBytes(4);
+                    }
+                }
+                if (oldTitle.equals(title)) throw new IllegalArgumentException("The corrected title is unchanged.");
+                byte[] correctedPdf = CertificatePdf.correctedTitle(original, oldTitle, title);
+                try (PreparedStatement s = c.prepareStatement("UPDATE issued_certificates SET revoked_at=CURRENT_TIMESTAMP,"
+                        + "revoked_by=?,revocation_reason=? WHERE id=? AND revoked_at IS NULL")) {
+                    s.setString(1, actor); s.setString(2, "Course title correction: " + reason); s.setLong(3, id);
+                    if (s.executeUpdate() != 1) throw new SQLException("Certificate disappeared during correction");
+                }
+                String newNumber = UUID.randomUUID().toString();
+                try (PreparedStatement s = c.prepareStatement("INSERT INTO issued_certificates "
+                        + "(certificate_number,course_id,student_id,training_cycle,student_name,certificate_title,"
+                        + "hours,instructor_name,department_name,completion_date,expiration_date,grader_id,graded_at,"
+                        + "pdf,issued_at,verification_code,reissued_from,grade_assignment_id,grade_minimum_score,"
+                        + "grade_snapshot,grade_flag,grade_checked_on) SELECT ?,course_id,student_id,training_cycle,"
+                        + "student_name,?,hours,instructor_name,department_name,completion_date,expiration_date,"
+                        + "grader_id,graded_at,?,CURRENT_TIMESTAMP,?,id,grade_assignment_id,grade_minimum_score,"
+                        + "grade_snapshot,grade_flag,grade_checked_on FROM issued_certificates WHERE id=?")) {
+                    s.setString(1, newNumber); s.setString(2, title); s.setBytes(3, correctedPdf);
+                    s.setString(4, VerificationCodes.generate()); s.setLong(5, id);
+                    if (s.executeUpdate() != 1) throw new SQLException("Certificate disappeared during correction");
+                }
+                audit(c, "certificate_title_corrected", course, "certificate=" + newNumber + "; previous=" + number
+                        + "; title=" + title + "; reason=" + reason, actor);
+                c.commit();
+                return newNumber;
+            } catch (SQLException | IOException | RuntimeException e) {
                 try { c.rollback(); } catch (SQLException rollback) { e.addSuppressed(rollback); }
                 throw e;
             }
