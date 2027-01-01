@@ -1,0 +1,188 @@
+package com.embertrack.certissuer.certificate;
+
+import javax.sql.DataSource;
+import java.math.BigDecimal;
+import java.sql.Connection;
+import java.sql.Date;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.List;
+import java.util.TimeZone;
+
+public final class CertificateRepository {
+    private final DataSource dataSource;
+    private static final String LIST_COLUMNS = "certificate_number,course_id,student_id,training_cycle,student_name,"
+            + "certificate_title,hours,instructor_name,department_name,completion_date,expiration_date,grader_id,"
+            + "graded_at,NULL AS pdf,revoked_at,revocation_reason";
+
+    public CertificateRepository(DataSource dataSource) {
+        this.dataSource = dataSource;
+    }
+
+    public record Branding(String department, byte[] logo, byte[] signature) {}
+    public record Certificate(String number, long courseId, long studentId, String cycle, String studentName,
+                              String title, BigDecimal hours, String instructor, String department,
+                              LocalDate completion, LocalDate expiration, Long graderId, Instant gradedAt,
+                              byte[] pdf, boolean revoked, String revocationReason) {}
+
+    public Branding branding() throws SQLException {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement s = c.prepareStatement(
+                     "SELECT department_name, logo, signature FROM certificate_branding WHERE id=1");
+             ResultSet r = s.executeQuery()) {
+            return r.next() ? new Branding(r.getString(1), r.getBytes(2), r.getBytes(3)) : null;
+        }
+    }
+
+    public void saveBranding(Branding value, String actor) throws SQLException {
+        try (Connection c = dataSource.getConnection()) {
+            c.setAutoCommit(false);
+            try {
+                try (PreparedStatement s = c.prepareStatement("INSERT INTO certificate_branding "
+                        + "(id,department_name,logo,signature,updated_by,updated_at) VALUES (1,?,?,?,?,CURRENT_TIMESTAMP) "
+                        + "ON DUPLICATE KEY UPDATE department_name=VALUES(department_name),logo=VALUES(logo),"
+                        + "signature=VALUES(signature),updated_by=VALUES(updated_by),updated_at=CURRENT_TIMESTAMP")) {
+                    s.setString(1, value.department()); s.setBytes(2, value.logo());
+                    s.setBytes(3, value.signature()); s.setString(4, actor); s.executeUpdate();
+                }
+                audit(c, "certificate_branding_updated", null, "Certificate branding updated", actor);
+                c.commit();
+            } catch (SQLException e) {
+                try { c.rollback(); } catch (SQLException rollback) { e.addSuppressed(rollback); }
+                throw e;
+            }
+        }
+    }
+
+    public LocalDate sessionDate(long courseId, long studentId) throws SQLException {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement s = c.prepareStatement(
+                     "SELECT session_date FROM admin_session_dates WHERE course_id=? AND student_id=?")) {
+            s.setLong(1, courseId); s.setLong(2, studentId);
+            try (ResultSet r = s.executeQuery()) { return r.next() ? r.getDate(1).toLocalDate() : null; }
+        }
+    }
+
+    public Certificate findCycle(long courseId, long studentId, String cycle) throws SQLException {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement s = c.prepareStatement("SELECT * FROM issued_certificates "
+                     + "WHERE course_id=? AND student_id=? AND training_cycle=?")) {
+            s.setLong(1, courseId); s.setLong(2, studentId); s.setString(3, cycle);
+            try (ResultSet r = s.executeQuery()) { return r.next() ? read(r) : null; }
+        }
+    }
+
+    public Certificate findOwned(String number, long courseId, long studentId) throws SQLException {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement s = c.prepareStatement("SELECT * FROM issued_certificates "
+                     + "WHERE certificate_number=? AND course_id=? AND student_id=?")) {
+            s.setString(1, number); s.setLong(2, courseId); s.setLong(3, studentId);
+            try (ResultSet r = s.executeQuery()) { return r.next() ? read(r) : null; }
+        }
+    }
+
+    public List<Certificate> owned(long courseId, long studentId) throws SQLException {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement s = c.prepareStatement("SELECT " + LIST_COLUMNS + " FROM issued_certificates "
+                     + "WHERE course_id=? AND student_id=? ORDER BY issued_at DESC")) {
+            s.setLong(1, courseId); s.setLong(2, studentId);
+            return list(s);
+        }
+    }
+
+    public List<Certificate> search(String query, int page) throws SQLException {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement s = c.prepareStatement("SELECT " + LIST_COLUMNS + " FROM issued_certificates "
+                     + "WHERE student_name LIKE ? ESCAPE '!' OR CONVERT(certificate_number USING utf8mb4) LIKE ? ESCAPE '!' "
+                     + "OR certificate_title LIKE ? ESCAPE '!' OR CAST(student_id AS CHAR) LIKE ? ESCAPE '!' "
+                     + "OR CAST(course_id AS CHAR) LIKE ? ESCAPE '!' "
+                     + "ORDER BY issued_at DESC, id DESC LIMIT 201 OFFSET ?")) {
+            String pattern = "%" + query.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%";
+            // LIKE escaping is expressed explicitly so searches are literal.
+            for (int i = 1; i <= 5; i++) s.setString(i, pattern);
+            s.setLong(6, (long) (page - 1) * 200);
+            return list(s);
+        }
+    }
+
+    private static List<Certificate> list(PreparedStatement s) throws SQLException {
+        List<Certificate> results = new ArrayList<>();
+        try (ResultSet r = s.executeQuery()) { while (r.next()) results.add(read(r)); }
+        return results;
+    }
+
+    public Certificate insert(Certificate value) throws SQLException {
+        String sql = "INSERT INTO issued_certificates (certificate_number,course_id,student_id,training_cycle,"
+                + "student_name,certificate_title,hours,instructor_name,department_name,completion_date,"
+                + "expiration_date,grader_id,graded_at,pdf,issued_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)";
+        try (Connection c = dataSource.getConnection(); PreparedStatement s = c.prepareStatement(sql)) {
+            s.setString(1, value.number()); s.setLong(2, value.courseId()); s.setLong(3, value.studentId());
+            s.setString(4, value.cycle()); s.setString(5, value.studentName()); s.setString(6, value.title());
+            s.setBigDecimal(7, value.hours()); s.setString(8, value.instructor()); s.setString(9, value.department());
+            s.setDate(10, Date.valueOf(value.completion())); s.setDate(11, Date.valueOf(value.expiration()));
+            if (value.graderId() == null) s.setNull(12, java.sql.Types.BIGINT); else s.setLong(12, value.graderId());
+            if (value.gradedAt() == null) s.setNull(13, java.sql.Types.TIMESTAMP);
+            else s.setTimestamp(13, Timestamp.from(value.gradedAt()), utc());
+            s.setBytes(14, value.pdf());
+            s.executeUpdate();
+            return value;
+        } catch (SQLException e) {
+            if (e.getErrorCode() == 1062) {
+                Certificate existing = findCycle(value.courseId(), value.studentId(), value.cycle());
+                if (existing != null) return existing;
+            }
+            throw e;
+        }
+    }
+
+    public boolean revoke(String number, String reason, String actor) throws SQLException {
+        try (Connection c = dataSource.getConnection()) {
+            c.setAutoCommit(false);
+            try {
+                int count;
+                try (PreparedStatement s = c.prepareStatement("UPDATE issued_certificates SET revoked_at=CURRENT_TIMESTAMP,"
+                        + "revoked_by=?, revocation_reason=? WHERE certificate_number=? AND revoked_at IS NULL")) {
+                    s.setString(1, actor); s.setString(2, reason); s.setString(3, number); count = s.executeUpdate();
+                }
+                if (count == 1) audit(c, "certificate_revoked", null, "certificate=" + number + "; reason=" + reason, actor);
+                c.commit();
+                return count == 1;
+            } catch (SQLException e) {
+                try { c.rollback(); } catch (SQLException rollback) { e.addSuppressed(rollback); }
+                throw e;
+            }
+        }
+    }
+
+    private static Certificate read(ResultSet r) throws SQLException {
+        long grader = r.getLong("grader_id");
+        Long graderId = r.wasNull() ? null : grader;
+        Timestamp graded = r.getTimestamp("graded_at", utc());
+        return new Certificate(r.getString("certificate_number"), r.getLong("course_id"), r.getLong("student_id"),
+                r.getString("training_cycle"), r.getString("student_name"), r.getString("certificate_title"),
+                r.getBigDecimal("hours"), r.getString("instructor_name"), r.getString("department_name"),
+                r.getDate("completion_date").toLocalDate(), r.getDate("expiration_date").toLocalDate(), graderId,
+                graded == null ? null : graded.toInstant(), r.getBytes("pdf"), r.getTimestamp("revoked_at") != null,
+                r.getString("revocation_reason"));
+    }
+
+    private static Calendar utc() {
+        return Calendar.getInstance(TimeZone.getTimeZone("UTC"));
+    }
+
+    private static void audit(Connection c, String action, Long courseId, String details, String actor)
+            throws SQLException {
+        try (PreparedStatement s = c.prepareStatement("INSERT INTO admin_audit_log "
+                + "(action,course_id,details,changed_by,changed_at) VALUES (?,?,?,?,CURRENT_TIMESTAMP)")) {
+            s.setString(1, action);
+            if (courseId == null) s.setNull(2, java.sql.Types.BIGINT); else s.setLong(2, courseId);
+            s.setString(3, details); s.setString(4, actor); s.executeUpdate();
+        }
+    }
+}

@@ -97,7 +97,10 @@ public final class LtiTokenValidator {
                 throw new JOSEException("Missing required LTI launch identity");
             }
             nonceStore.consume(expectedNonce, expiration.toInstant().plusSeconds(CLOCK_SKEW_SECONDS));
-            return new LtiLaunch(name, userId, courseId);
+            Object roles = claims.getClaim("https://purl.imsglobal.org/spec/lti/claim/roles");
+            boolean learner = roles instanceof List<?> list
+                    && list.contains("http://purl.imsglobal.org/vocab/lis/v2/membership#Learner");
+            return new LtiLaunch(name, userId, courseId, learner);
         } catch (java.text.ParseException e) {
             throw new JOSEException("Invalid LTI token claims", e);
         }

@@ -41,7 +41,7 @@ public final class LtiLaunchServlet extends HttpServlet {
         try {
             LtiLaunch launch = validator.validate(token, pending.nonce());
             session.setAttribute(LAUNCH_ATTRIBUTE, launch);
-            response.sendRedirect(config.get("app_url") + "/lti/test");
+            response.sendRedirect(config.get("app_url") + "/certificate");
         } catch (NonceReplayException e) {
             response.sendError(HttpServletResponse.SC_UNAUTHORIZED, "LTI launch validation failed");
         } catch (JOSEException e) {
