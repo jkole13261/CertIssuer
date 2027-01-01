@@ -7,6 +7,7 @@ import jakarta.servlet.http.HttpServlet;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.servlet.http.HttpSession;
+import org.owasp.encoder.Encode;
 
 import java.io.IOException;
 import java.net.URI;
@@ -133,17 +134,13 @@ public final class LtiLoginServlet extends HttpServlet {
 
     static String authForm(String authUrl, Map<String, String> parameters) {
         StringBuilder html = new StringBuilder("<!doctype html><html><body><form id=\"lti-login\" method=\"get\" action=\"")
-                .append(escapeHtml(authUrl)).append("\">");
+                .append(Encode.forHtmlAttribute(authUrl)).append("\">");
         parameters.forEach((name, value) -> html.append("<input type=\"hidden\" name=\"")
-                .append(escapeHtml(name)).append("\" value=\"").append(escapeHtml(value)).append("\">"));
+                .append(Encode.forHtmlAttribute(name)).append("\" value=\"")
+                .append(Encode.forHtmlAttribute(value)).append("\">"));
         return html.append("<button type=\"submit\">Continue to Canvas</button></form>")
                 .append("<script>document.getElementById('lti-login').submit()</script></body></html>")
                 .toString();
-    }
-
-    private static String escapeHtml(String value) {
-        return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-                .replace("\"", "&quot;").replace("'", "&#39;");
     }
 
     private static String randomValue() {
