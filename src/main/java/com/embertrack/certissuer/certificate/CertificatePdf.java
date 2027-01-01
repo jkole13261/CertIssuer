@@ -1,19 +1,68 @@
 package com.embertrack.certissuer.certificate;
 
+import com.google.zxing.BarcodeFormat;
+import com.google.zxing.WriterException;
+import com.google.zxing.qrcode.QRCodeWriter;
+import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDPageContentStream;
 import org.apache.pdfbox.pdmodel.common.PDRectangle;
 import org.apache.pdfbox.pdmodel.font.PDType0Font;
 import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
+import org.apache.pdfbox.pdmodel.graphics.image.LosslessFactory;
+import org.apache.pdfbox.pdmodel.interactive.action.PDActionURI;
+import org.apache.pdfbox.pdmodel.interactive.annotation.PDAnnotationLink;
+import org.apache.pdfbox.pdmodel.interactive.annotation.PDBorderStyleDictionary;
 
 import java.awt.Color;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.awt.image.BufferedImage;
 
 public final class CertificatePdf {
     private CertificatePdf() {}
+
+    public static byte[] withVerification(byte[] original, String number, String code) throws IOException {
+        if (code == null || !code.matches("[A-Za-z0-9_-]{22}")) throw new IOException("Missing verification code");
+        String url = "https://certs.embertrack.com/verify/" + code;
+        try (PDDocument document = Loader.loadPDF(original);
+             InputStream fontData = CertificatePdf.class.getResourceAsStream("/fonts/DejaVuSans.ttf")) {
+            if (fontData == null) throw new IOException("Certificate font is unavailable");
+            PDType0Font font = PDType0Font.load(document, fontData);
+            var bits = new QRCodeWriter().encode(url, BarcodeFormat.QR_CODE, 128, 128);
+            BufferedImage qr = new BufferedImage(bits.getWidth(), bits.getHeight(), BufferedImage.TYPE_INT_RGB);
+            for (int y = 0; y < bits.getHeight(); y++) {
+                for (int x = 0; x < bits.getWidth(); x++) qr.setRGB(x, y, bits.get(x, y) ? 0 : 0xffffff);
+            }
+            try (PDPageContentStream out = new PDPageContentStream(document, document.getPage(0),
+                    PDPageContentStream.AppendMode.APPEND, true, true)) {
+                out.setNonStrokingColor(Color.WHITE);
+                out.addRect(150, 79, 492, 17);
+                out.fill();
+                out.setNonStrokingColor(Color.BLACK);
+                center(out, font, "Certificate number: " + number, 85, 10, 490);
+                out.drawImage(LosslessFactory.createFromImage(document, qr), 55, 35, 75, 75);
+                center(out, font, url, 54, 9, 500);
+            }
+            float width = Math.min(500, font.getStringWidth(url) / 1000f * 9);
+            PDAnnotationLink link = new PDAnnotationLink();
+            link.setRectangle(new PDRectangle((792 - width) / 2, 51, width, 12));
+            PDActionURI action = new PDActionURI();
+            action.setURI(url);
+            link.setAction(action);
+            PDBorderStyleDictionary border = new PDBorderStyleDictionary();
+            border.setWidth(0);
+            link.setBorderStyle(border);
+            document.getPage(0).getAnnotations().add(link);
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            document.save(bytes);
+            return bytes.toByteArray();
+        } catch (WriterException e) {
+            throw new IOException("Could not encode certificate verification link", e);
+        }
+    }
 
     public static byte[] render(CertificateRepository.Certificate certificate,
                                 CertificateRepository.Branding branding, boolean sample) throws IOException {

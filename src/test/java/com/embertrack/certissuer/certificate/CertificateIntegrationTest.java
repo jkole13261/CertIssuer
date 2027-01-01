@@ -85,11 +85,15 @@ class CertificateIntegrationTest {
         assertTrue(invoke(servlet, new LtiLaunch("Teacher", Long.toString(student),
                 Long.toString(course), false), null).body.toString().contains("Not yet: Learner role"));
         assertTrue(repo.search("Élodie", 1).stream().anyMatch(c -> c.number().equals(issued.number())));
-        assertArrayEquals(issued.pdf(), invoke(servlet, launch, issued.number()).bytes.toByteArray());
+        byte[] download = invoke(servlet, launch, issued.number()).bytes.toByteArray();
+        try (var pdf = org.apache.pdfbox.Loader.loadPDF(download)) {
+            assertTrue(new org.apache.pdfbox.text.PDFTextStripper().getText(pdf)
+                    .contains(repo.verificationCode(issued.number())));
+        }
         new AdminRepository(db).saveSettings(new AdminRepository.CourseSettings(course, "Changed",
                 BigDecimal.TEN, "New Instructor", "cycle", 24, true, null, BigDecimal.ZERO), "test");
         repo.saveBranding(new CertificateRepository.Branding("Changed Department", image(), image()), "test");
-        assertArrayEquals(issued.pdf(), invoke(servlet, launch, issued.number()).bytes.toByteArray());
+        assertArrayEquals(download, invoke(servlet, launch, issued.number()).bytes.toByteArray());
         assertTrue(repo.revoke(issued.number(), "Incorrect completion", "admin"));
         assertEquals(404, invoke(servlet, launch, issued.number()).status.get());
         assertTrue(invoke(servlet, launch, null).body.toString().contains("Revoked"));
@@ -153,13 +157,19 @@ class CertificateIntegrationTest {
         var failed = invoke(servlet, launch, null);
         assertTrue(failed.body.toString().contains("Canvas is unavailable"));
         assertNull(repo.findCycle(course, student, "cycle"));
-        byte[] issuedPdf = {37, 80, 68, 70};
-        repo.insert(new CertificateRepository.Certificate(java.util.UUID.randomUUID().toString(), course, student,
+        var draft = new CertificateRepository.Certificate(java.util.UUID.randomUUID().toString(), course, student,
                 "cycle", "Student", "Course", BigDecimal.ONE, "Instructor", "Department",
-                LocalDate.of(2026, 1, 1), LocalDate.of(2027, 1, 1), null, null, issuedPdf, false, null));
+                LocalDate.of(2026, 1, 1), LocalDate.of(2027, 1, 1), null, null, null, false, null);
+        byte[] issuedPdf = CertificatePdf.render(draft, repo.branding(), false);
+        repo.insert(new CertificateRepository.Certificate(draft.number(), course, student, draft.cycle(),
+                draft.studentName(), draft.title(), draft.hours(), draft.instructor(), draft.department(),
+                draft.completion(), draft.expiration(), null, null, issuedPdf, false, null));
         var certificate = repo.findCycle(course, student, "cycle");
         assertTrue(invoke(servlet, launch, null).body.toString().contains("Download PDF"));
-        assertArrayEquals(issuedPdf, invoke(servlet, launch, certificate.number()).bytes.toByteArray());
+        try (var pdf = org.apache.pdfbox.Loader.loadPDF(invoke(servlet, launch, certificate.number()).bytes.toByteArray())) {
+            assertTrue(new org.apache.pdfbox.text.PDFTextStripper().getText(pdf)
+                    .contains(repo.verificationCode(certificate.number())));
+        }
     }
 
     private static AdminRepository.CourseSettings settings(long course) {

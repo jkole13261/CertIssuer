@@ -63,6 +63,8 @@ public final class AdminServlet extends HttpServlet {
                 preview(request, response);
             } else if ("/certificates".equals(path)) {
                 showCertificates(request, response, session);
+            } else if ("/export".equals(path)) {
+                exportCertificates(request, response);
             } else {
                 showCourses(request, response, session);
             }
@@ -119,6 +121,8 @@ public final class AdminServlet extends HttpServlet {
                 saveBranding(request, response, session);
             } else if ("/revoke".equals(path)) {
                 revoke(request, response, session);
+            } else if ("/reissue".equals(path)) {
+                reissue(request, response, session);
             } else {
                 response.sendError(HttpServletResponse.SC_NOT_FOUND);
             }
@@ -466,7 +470,7 @@ public final class AdminServlet extends HttpServlet {
         StringBuilder body = new StringBuilder("<h1>Issued certificates</h1><form method=\"get\"><label>Search "
                 + "<input name=\"q\" value=\"").append(h(query)).append("\"></label><button>Search</button></form>")
                 .append("<table><tr><th>Number</th><th>Student</th>"
-                        + "<th>Course</th><th>Cycle</th><th>Status</th><th>Revoke</th></tr>");
+                        + "<th>Course</th><th>Cycle</th><th>Status</th><th>Action</th></tr>");
         for (CertificateRepository.Certificate c : results.subList(0, Math.min(200, results.size()))) {
             body.append("<tr><td>").append(h(c.number())).append("</td><td>").append(h(c.studentName()))
                     .append(" (").append(c.studentId()).append(")</td><td>").append(h(c.title()))
@@ -478,6 +482,10 @@ public final class AdminServlet extends HttpServlet {
                     .append("\"><input type=\"hidden\" name=\"number\" value=\"").append(h(c.number()))
                     .append("\"><label>Reason <input required maxlength=\"850\" name=\"reason\"></label>"
                             + "<button type=\"submit\">Revoke</button></form>");
+            else body.append("<form method=\"post\" action=\"").append(h(request.getContextPath()))
+                    .append("/admin/reissue\"><input type=\"hidden\" name=\"csrf\" value=\"").append(h(session.csrfToken()))
+                    .append("\"><input type=\"hidden\" name=\"number\" value=\"").append(h(c.number()))
+                    .append("\"><button type=\"submit\">Reissue</button></form>");
             body.append("</td></tr>");
         }
         body.append("</table><nav>");
@@ -486,8 +494,71 @@ public final class AdminServlet extends HttpServlet {
         body.append("Page ").append(page);
         if (results.size() > 200 && page < Integer.MAX_VALUE)
             body.append(" <a href=\"").append(queryString).append(page + 1).append("\">Next</a>");
-        body.append("</nav>");
+        body.append("</nav><h2>Grade flags</h2><ul>");
+        for (CertificateRepository.GradeFlag flag : certificates(request).gradeFlags()) {
+            body.append("<li>").append(h(flag.student())).append(" — ").append(h(flag.title())).append(" — ")
+                    .append(h(flag.number())).append(": ").append(h(flag.flag())).append("</li>");
+        }
+        body.append("</ul><h2>Expiring in the next 60 days</h2><ul>");
+        for (CertificateRepository.Certificate c : certificates(request).expiring(LocalDate.now())) {
+            body.append("<li>").append(h(c.studentName())).append(" — ").append(h(c.title()))
+                    .append(" — ").append(h(c.number())).append(" — ").append(c.expiration()).append("</li>");
+        }
+        body.append("</ul><h2>Export CSV</h2><form method=\"get\" action=\"")
+                .append(h(request.getContextPath())).append("/admin/export\">")
+                .append("<label>Course ID <input required type=\"number\" min=\"1\" name=\"course_id\"></label>")
+                .append("<label>From completion date <input required type=\"date\" name=\"from\"></label>")
+                .append("<label>To completion date <input required type=\"date\" name=\"to\"></label>")
+                .append("<button>Export</button></form>");
         render(request, response, session, body.toString());
+    }
+
+    private void exportCertificates(HttpServletRequest request, HttpServletResponse response)
+            throws SQLException, IOException {
+        try {
+            long course = longParameter(request, "course_id");
+            LocalDate from = LocalDate.parse(required(request, "from", 10));
+            LocalDate to = LocalDate.parse(required(request, "to", 10));
+            if (from.isAfter(to)) throw new IllegalArgumentException("Invalid date range");
+            List<CertificateRepository.Certificate> values = certificates(request).export(course, from, to);
+            response.setHeader("Cache-Control", "no-store");
+            response.setHeader("Content-Disposition", "attachment; filename=\"certificates.csv\"");
+            response.setContentType("text/csv;charset=UTF-8");
+            var out = response.getWriter();
+            out.write("name,course,hours,session date,instructor,certificate number,status\r\n");
+            LocalDate today = LocalDate.now();
+            for (CertificateRepository.Certificate c : values) {
+                String status = c.revoked() ? "Revoked" : c.expiration().isBefore(today) ? "Expired" : "Valid";
+                out.write(String.join(",", csv(c.studentName()), csv(c.title()), csv(c.hours().toPlainString()),
+                        csv(c.completion().toString()), csv(c.instructor()), csv(c.number()), csv(status)) + "\r\n");
+            }
+        } catch (IllegalArgumentException | java.time.DateTimeException e) {
+            page(response, 400, "Invalid export", "Choose a course and valid date range.",
+                    request.getContextPath() + "/admin/certificates");
+        }
+    }
+
+    static String csv(String value) {
+        int i = 0;
+        while (i < value.length() && (Character.isWhitespace(value.charAt(i)) || Character.isSpaceChar(value.charAt(i))
+                || Character.isISOControl(value.charAt(i)) || value.charAt(i) == '\ufeff')) i++;
+        if (i > 0 || (i < value.length() && "=+-@".indexOf(value.charAt(i)) >= 0)) value = "'" + value;
+        return "\"" + value.replace("\"", "\"\"") + "\"";
+    }
+
+    private void reissue(HttpServletRequest request, HttpServletResponse response, AdminSessionStore.AdminSession session)
+            throws SQLException, IOException {
+        try {
+            String number = required(request, "number", 36);
+            if (!certificates(request).reissue(number, session.subject())) {
+                page(response, 400, "Cannot reissue", "The certificate must be revoked and not already reissued.",
+                        request.getContextPath() + "/admin/certificates");
+                return;
+            }
+            response.sendRedirect(request.getContextPath() + "/admin/certificates");
+        } catch (IllegalArgumentException e) {
+            page(response, 400, "Invalid reissue", e.getMessage(), request.getContextPath() + "/admin/certificates");
+        }
     }
 
     private void revoke(HttpServletRequest request, HttpServletResponse response, AdminSessionStore.AdminSession session)
