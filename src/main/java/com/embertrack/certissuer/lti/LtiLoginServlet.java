@@ -10,8 +10,6 @@ import jakarta.servlet.http.HttpSession;
 
 import java.io.IOException;
 import java.net.URI;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.Base64;
@@ -57,27 +55,24 @@ public final class LtiLoginServlet extends HttpServlet {
         }
 
         String redirectUri = config.get("app_url") + "/lti/launch";
-        StringBuilder location = new StringBuilder(config.get("auth_url")).append("?")
-                .append("scope=openid")
-                .append("&response_type=id_token")
-                .append("&response_mode=form_post")
-                .append("&prompt=none")
-                .append("&client_id=").append(encode(config.get("client_id")))
-                .append("&redirect_uri=").append(encode(redirectUri))
-                .append("&login_hint=").append(encode(loginHint))
-                .append("&target_link_uri=").append(encode(targetLinkUri))
-                .append("&state=").append(encode(state))
-                .append("&nonce=").append(encode(nonce));
+        Map<String, String> parameters = new java.util.LinkedHashMap<>();
+        parameters.put("scope", "openid");
+        parameters.put("response_type", "id_token");
+        parameters.put("response_mode", "form_post");
+        parameters.put("prompt", "none");
+        parameters.put("client_id", config.get("client_id"));
+        parameters.put("redirect_uri", redirectUri);
+        parameters.put("login_hint", loginHint);
+        parameters.put("target_link_uri", targetLinkUri);
+        parameters.put("state", state);
+        parameters.put("nonce", nonce);
         String messageHint = request.getParameter("lti_message_hint");
         if (messageHint != null) {
-            location.append("&lti_message_hint=").append(encode(messageHint));
+            parameters.put("lti_message_hint", messageHint);
         }
-        String redirectLocation = location.toString();
-        if (!isAuthorizationRedirect(config.get("auth_url"), redirectLocation)) {
-            response.sendError(HttpServletResponse.SC_BAD_REQUEST);
-            return;
-        }
-        response.sendRedirect(redirectLocation);
+        response.setContentType("text/html;charset=UTF-8");
+        response.setHeader("Cache-Control", "no-store");
+        response.getWriter().write(authForm(config.get("auth_url"), parameters));
     }
 
     static PendingLogin consumePending(HttpSession session, String state) {
@@ -136,28 +131,25 @@ public final class LtiLoginServlet extends HttpServlet {
         return uri.getPort() < 0 ? 443 : uri.getPort();
     }
 
-    private static boolean isAuthorizationRedirect(String configuredUrl, String redirectLocation) {
-        try {
-            URI configured = URI.create(configuredUrl);
-            URI redirect = URI.create(redirectLocation);
-            return "https".equalsIgnoreCase(redirect.getScheme())
-                    && configured.getHost().equalsIgnoreCase(redirect.getHost())
-                    && effectivePort(configured) == effectivePort(redirect)
-                    && configured.getPath().equals(redirect.getPath())
-                    && redirect.getUserInfo() == null && redirect.getFragment() == null;
-        } catch (IllegalArgumentException e) {
-            return false;
-        }
+    static String authForm(String authUrl, Map<String, String> parameters) {
+        StringBuilder html = new StringBuilder("<!doctype html><html><body><form id=\"lti-login\" method=\"get\" action=\"")
+                .append(escapeHtml(authUrl)).append("\">");
+        parameters.forEach((name, value) -> html.append("<input type=\"hidden\" name=\"")
+                .append(escapeHtml(name)).append("\" value=\"").append(escapeHtml(value)).append("\">"));
+        return html.append("<button type=\"submit\">Continue to Canvas</button></form>")
+                .append("<script>document.getElementById('lti-login').submit()</script></body></html>")
+                .toString();
+    }
+
+    private static String escapeHtml(String value) {
+        return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                .replace("\"", "&quot;").replace("'", "&#39;");
     }
 
     private static String randomValue() {
         byte[] bytes = new byte[32];
         RANDOM.nextBytes(bytes);
         return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
-    }
-
-    private static String encode(String value) {
-        return URLEncoder.encode(value, StandardCharsets.UTF_8);
     }
 
     private static boolean blank(String value) {

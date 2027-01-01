@@ -8,8 +8,10 @@ import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LtiLoginServletTest {
     @Test
@@ -34,5 +36,14 @@ class LtiLoginServletTest {
 
         assertNotNull(LtiLoginServlet.consumePending(session, "one-time-state"));
         assertNull(LtiLoginServlet.consumePending(session, "one-time-state"));
+    }
+
+    @Test
+    void authorizationFormEscapesUntrustedParameterValues() {
+        String html = LtiLoginServlet.authForm("https://canvas.example.test/authorize",
+                Map.of("login_hint", "\" onfocus=\"alert(1)\"><script>bad()</script>"));
+
+        assertTrue(html.contains("&quot; onfocus=&quot;alert(1)&quot;&gt;&lt;script&gt;bad()&lt;/script&gt;"));
+        assertFalse(html.contains("value=\"\" onfocus="));
     }
 }
