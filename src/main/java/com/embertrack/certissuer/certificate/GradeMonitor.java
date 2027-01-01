@@ -1,6 +1,7 @@
 package com.embertrack.certissuer.certificate;
 
 import com.embertrack.certissuer.admin.CanvasClient;
+import com.embertrack.certissuer.admin.AlertService;
 
 import javax.sql.DataSource;
 import java.io.IOException;
@@ -19,12 +20,18 @@ public final class GradeMonitor implements Runnable {
     private static final Logger LOG = Logger.getLogger(GradeMonitor.class.getName());
     private final DataSource source;
     private final CanvasClient canvas;
+    private final AlertService alerts;
 
-    record Candidate(long id, long course, long student, Long assignment, BigDecimal minimum) {}
+    record Candidate(long id, long course, long student, Long assignment, BigDecimal minimum, String existingFlag) {}
 
     public GradeMonitor(DataSource source, CanvasClient canvas) {
+        this(source, canvas, null);
+    }
+
+    public GradeMonitor(DataSource source, CanvasClient canvas, AlertService alerts) {
         this.source = source;
         this.canvas = canvas;
+        this.alerts = alerts;
     }
 
     @Override public void run() {
@@ -35,10 +42,25 @@ public final class GradeMonitor implements Runnable {
             int acquired = result.getInt(1);
             if (result.wasNull()) throw new SQLException("Grade monitor lock failed");
             if (acquired == 0) return;
+            boolean daily = alerts != null && !checkedToday();
+            boolean success = true;
+            if (daily) {
+                try {
+                    canvas.checkConnection();
+                } catch (IOException e) {
+                    LOG.log(Level.WARNING, "Daily Canvas connection check failed", e);
+                    success = false;
+                }
+            }
             for (Candidate candidate : candidates()) {
                 if (Thread.currentThread().isInterrupted()) return;
-                check(candidate);
+                if (!check(candidate)) success = false;
             }
+            if (!success && alerts != null) {
+                alerts.alert("canvas_daily", "CertIssuer: Canvas check failed",
+                        "A Canvas check failed. Review the application logs and Canvas connection.");
+            }
+            if (daily) markDaily(success);
         } catch (SQLException e) {
             LOG.log(Level.SEVERE, "Daily certificate grade monitoring failed", e);
         } catch (InterruptedException e) {
@@ -51,7 +73,7 @@ public final class GradeMonitor implements Runnable {
         String sql = "SELECT c.id,c.course_id,c.student_id,"
                 + "CASE WHEN c.grade_snapshot THEN c.grade_assignment_id "
                 + "WHEN s.online_only=0 THEN s.in_person_assignment_id END AS assignment_id,"
-                + "CASE WHEN c.grade_snapshot THEN c.grade_minimum_score "
+                + "c.grade_flag,CASE WHEN c.grade_snapshot THEN c.grade_minimum_score "
                 + "WHEN s.online_only=0 THEN s.minimum_score END AS minimum_score "
                 + "FROM issued_certificates c LEFT JOIN admin_course_settings s ON s.course_id=c.course_id "
                 + "WHERE c.revoked_at IS NULL AND c.expiration_date>=CURRENT_DATE "
@@ -64,13 +86,13 @@ public final class GradeMonitor implements Runnable {
                 long assignment = r.getLong("assignment_id");
                 Long assignmentId = r.wasNull() ? null : assignment;
                 values.add(new Candidate(r.getLong("id"), r.getLong("course_id"), r.getLong("student_id"),
-                        assignmentId, r.getBigDecimal("minimum_score")));
+                        assignmentId, r.getBigDecimal("minimum_score"), r.getString("grade_flag")));
             }
         }
         return values;
     }
 
-    void check(Candidate candidate) throws SQLException, InterruptedException {
+    boolean check(Candidate candidate) throws SQLException, InterruptedException {
         String flag;
         if (candidate.assignment() == null || candidate.minimum() == null) {
             flag = "Missing in-person grading settings; review required";
@@ -83,19 +105,43 @@ public final class GradeMonitor implements Runnable {
                     LOG.log(Level.WARNING, "Canvas grade check failed for certificate " + candidate.id()
                             + "; retrying tomorrow", e);
                     markAttempt(candidate.id());
-                    return;
+                    return false;
                 }
                 flag = "In-person grade or assignment not found; review required";
             } catch (IOException e) {
                 LOG.log(Level.WARNING, "Canvas grade check failed for certificate " + candidate.id()
                         + "; retrying tomorrow", e);
                 markAttempt(candidate.id());
-                return;
+                return false;
             }
         }
         try (Connection c = source.getConnection(); PreparedStatement s = c.prepareStatement(
                 "UPDATE issued_certificates SET grade_flag=?,grade_checked_on=CURRENT_DATE WHERE id=?")) {
             s.setString(1, flag); s.setLong(2, candidate.id()); s.executeUpdate();
+        }
+        if (flag != null && candidate.existingFlag() == null && alerts != null) {
+            alerts.alert("certificate_" + candidate.id(), "CertIssuer: certificate flagged",
+                    "A certificate was newly flagged for review. Certificate record ID: " + candidate.id()
+                            + ". Sign in to the admin area for details.");
+        }
+        return true;
+    }
+
+    private boolean checkedToday() throws SQLException {
+        try (Connection c = source.getConnection(); PreparedStatement s = c.prepareStatement(
+                "SELECT last_completed_on=CURRENT_DATE FROM canvas_monitor_status WHERE id=1");
+             ResultSet r = s.executeQuery()) {
+            return r.next() && r.getBoolean(1);
+        }
+    }
+
+    private void markDaily(boolean success) throws SQLException {
+        try (Connection c = source.getConnection(); PreparedStatement s = c.prepareStatement(
+                "INSERT INTO canvas_monitor_status (id,last_success,last_completed_on) "
+                + "VALUES (1,CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE NULL END,CURRENT_DATE) "
+                + "ON DUPLICATE KEY UPDATE last_success=CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE last_success END,"
+                + "last_completed_on=CURRENT_DATE")) {
+            s.setBoolean(1, success); s.setBoolean(2, success); s.executeUpdate();
         }
     }
 

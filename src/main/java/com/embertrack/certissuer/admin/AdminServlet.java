@@ -65,6 +65,8 @@ public final class AdminServlet extends HttpServlet {
                 showCertificates(request, response, session);
             } else if ("/export".equals(path)) {
                 exportCertificates(request, response);
+            } else if ("/class-record".equals(path)) {
+                downloadClassRecord(request, response, session);
             } else {
                 showCourses(request, response, session);
             }
@@ -123,6 +125,8 @@ public final class AdminServlet extends HttpServlet {
                 revoke(request, response, session);
             } else if ("/reissue".equals(path)) {
                 reissue(request, response, session);
+            } else if ("/test-email".equals(path)) {
+                testEmail(request, response, session);
             } else {
                 response.sendError(HttpServletResponse.SC_NOT_FOUND);
             }
@@ -140,6 +144,25 @@ public final class AdminServlet extends HttpServlet {
         AdminRepository repository = repository(request);
         int page = parsePage(request.getParameter("page"));
         StringBuilder body = new StringBuilder("<h1>Courses</h1><p>Choose a course to configure certificates.</p>");
+        try {
+            String success = repository.lastCanvasSuccess();
+            body.append("<p>Last successful Canvas check: ")
+                    .append(success == null ? "Never" : h(success)).append("</p>");
+        } catch (SQLException e) {
+            java.util.logging.Logger.getLogger(AdminServlet.class.getName())
+                    .log(java.util.logging.Level.WARNING, "Could not load Canvas monitor status", e);
+            body.append("<p class=\"notice\">Canvas check status is unavailable.</p>");
+        }
+        body.append("<form method=\"post\" action=\"").append(h(request.getContextPath()))
+                .append("/admin/test-email\"><input type=\"hidden\" name=\"csrf\" value=\"")
+                .append(h(session.csrfToken())).append("\"><button type=\"submit\">Send test email</button></form>");
+        body.append("<h2>Class record PDF</h2><form method=\"get\" action=\"")
+                .append(h(request.getContextPath())).append("/admin/class-record\">")
+                .append("<label for=\"record_course\">Canvas course ID</label>")
+                .append("<input required type=\"number\" min=\"1\" id=\"record_course\" name=\"course_id\">")
+                .append("<label for=\"home_record_date\">Session date</label>")
+                .append("<input required type=\"date\" id=\"home_record_date\" name=\"date\">")
+                .append("<button type=\"submit\">Download class record</button></form>");
         try {
             List<Map<String, Object>> courses = service(request, CanvasClient.class).courses();
             int pages = Math.max(1, (courses.size() + PAGE_SIZE - 1) / PAGE_SIZE);
@@ -167,6 +190,25 @@ public final class AdminServlet extends HttpServlet {
         render(request, response, session, body.toString());
     }
 
+    private void testEmail(HttpServletRequest request, HttpServletResponse response,
+                           AdminSessionStore.AdminSession session) throws IOException {
+        AlertService alerts = service(request, AlertService.class);
+        if (!alerts.enabled()) {
+            render(request, response, session, "<h1>Test email</h1><p>Email is disabled in the external configuration.</p>");
+            return;
+        }
+        try {
+            alerts.sendTest();
+            render(request, response, session, "<h1>Test email</h1><p>Test email sent.</p>");
+        } catch (jakarta.mail.MessagingException | IllegalArgumentException e) {
+            java.util.logging.Logger.getLogger(AdminServlet.class.getName())
+                    .log(java.util.logging.Level.WARNING, "Test email failed", e);
+            response.setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);
+            render(request, response, session, "<h1>Test email</h1><p class=\"notice\">"
+                    + "Test email could not be sent. Check the SMTP configuration and application logs.</p>");
+        }
+    }
+
     private void showCourse(HttpServletRequest request, HttpServletResponse response,
                             AdminSessionStore.AdminSession session)
             throws SQLException, IOException, InterruptedException {
@@ -192,6 +234,15 @@ public final class AdminServlet extends HttpServlet {
             input(body, "certificate_title", "Certificate title", setting(settings, "title", ""));
             input(body, "hours", "Hours", setting(settings, "hours", ""));
             input(body, "instructor", "Instructor name", setting(settings, "instructor", ""));
+            body.append("<label for=\"trainer_name\">Trainer name</label><input id=\"trainer_name\" "
+                    + "name=\"trainer_name\" maxlength=\"200\" value=\"")
+                    .append(h(setting(settings, "trainerName", ""))).append("\">");
+            body.append("<label for=\"content_summary\">Content summary</label><textarea id=\"content_summary\" "
+                    + "name=\"content_summary\" maxlength=\"10000\">")
+                    .append(h(setting(settings, "contentSummary", ""))).append("</textarea>");
+            body.append("<label for=\"trainer_qualifications\">Trainer qualifications</label>"
+                    + "<textarea id=\"trainer_qualifications\" name=\"trainer_qualifications\" maxlength=\"10000\">")
+                    .append(h(setting(settings, "trainerQualifications", ""))).append("</textarea>");
             input(body, "cycle", "Training cycle", setting(settings, "cycle", ""));
             input(body, "expiration_months", "Expiration in months", setting(settings, "expirationMonths", "12"));
             input(body, "minimum_score", "Minimum score", setting(settings, "minimumScore", "0"));
@@ -221,6 +272,9 @@ public final class AdminServlet extends HttpServlet {
             long courseId = longParameter(request, "course_id");
             String title = required(request, "certificate_title", 200);
             String instructor = required(request, "instructor", 200);
+            String trainerName = optional(request, "trainer_name", 200);
+            String summary = optional(request, "content_summary", 10000);
+            String qualifications = optional(request, "trainer_qualifications", 10000);
             String cycle = required(request, "cycle", 40);
             BigDecimal hours = decimal(request, "hours", true);
             BigDecimal score = decimal(request, "minimum_score", false);
@@ -238,7 +292,8 @@ public final class AdminServlet extends HttpServlet {
                 if (!exists) throw new IllegalArgumentException("Choose an assignment from this course.");
             }
             repository(request).saveSettings(new AdminRepository.CourseSettings(courseId, title, hours, instructor,
-                    cycle, expiration, online, assignmentId, score), session.displayName());
+                    cycle, expiration, online, assignmentId, score, summary, trainerName, qualifications),
+                    session.displayName());
             response.sendRedirect(request.getContextPath() + "/admin/course?id=" + courseId);
         } catch (IOException e) {
             page(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "Canvas unavailable",
@@ -265,6 +320,7 @@ public final class AdminServlet extends HttpServlet {
         AdminRepository repository = repository(request);
         Map<Long, AdminRepository.SessionDate> dates = new HashMap<>();
         for (AdminRepository.SessionDate date : repository.sessionDates(courseId)) dates.put(date.studentId(), date);
+        Map<Long, String> jobTitles = repository.jobTitles();
         AdminRepository.CourseSettings settings = repository.getSettings(courseId);
         Map<Long, String> grades = new HashMap<>();
         if (settings != null && settings.inPersonAssignmentId() != null) {
@@ -290,7 +346,7 @@ public final class AdminServlet extends HttpServlet {
                 .append(courseId).append("\"><label for=\"session_date\">Session date</label>")
                 .append("<input required type=\"date\" id=\"session_date\" name=\"session_date\" max=\"")
                 .append(LocalDate.now()).append("\"><table><thead><tr><th>Select</th><th>Student</th>")
-                .append("<th>Module progress</th><th>In-person grade</th><th>Session date</th>")
+                .append("<th>Job title</th><th>Module progress</th><th>In-person grade</th><th>Session date</th>")
                 .append("</tr></thead><tbody>");
         try {
             for (Map<String, Object> student : roster) {
@@ -299,7 +355,10 @@ public final class AdminServlet extends HttpServlet {
                 List<Map<String, Object>> modules = service(request, CanvasClient.class)
                         .moduleProgress(courseId, studentId);
                 body.append("<tr><td><input type=\"checkbox\" name=\"student_id\" value=\"")
-                        .append(studentId).append("\"></td><td>").append(h(name)).append("</td><td>");
+                        .append(studentId).append("\"></td><td>").append(h(name))
+                        .append("</td><td><input aria-label=\"Job title for ").append(h(name))
+                        .append("\" name=\"job_title_").append(studentId).append("\" maxlength=\"200\" value=\"")
+                        .append(h(jobTitles.getOrDefault(studentId, ""))).append("\"></td><td>");
                 if (modules.isEmpty()) body.append("No modules");
                 else {
                     List<String> progress = new ArrayList<>();
@@ -323,8 +382,40 @@ public final class AdminServlet extends HttpServlet {
                     + "Module progress could not be loaded; please try again later.</p>");
             return;
         }
-        body.append("</tbody></table><button type=\"submit\">Apply date to selected students</button></form>");
+        body.append("</tbody></table><button type=\"submit\">Apply date to selected students</button></form>")
+                .append("<h2>Class record PDF</h2><form method=\"get\" action=\"")
+                .append(h(request.getContextPath())).append("/admin/class-record\">")
+                .append("<input type=\"hidden\" name=\"course_id\" value=\"").append(courseId).append("\">")
+                .append("<label for=\"record_date\">Session date</label>")
+                .append("<input required type=\"date\" id=\"record_date\" name=\"date\">")
+                .append("<button type=\"submit\">Download class record</button></form>");
         render(request, response, session, body.toString());
+    }
+
+    private void downloadClassRecord(HttpServletRequest request, HttpServletResponse response,
+                                     AdminSessionStore.AdminSession session) throws SQLException, IOException {
+        long course = courseId(request);
+        String dateValue = request.getParameter("date");
+        if (dateValue == null) throw new IllegalArgumentException("Session date is required.");
+        LocalDate date;
+        try {
+            date = LocalDate.parse(dateValue);
+        } catch (java.time.format.DateTimeParseException e) {
+            throw new IllegalArgumentException("Invalid session date.", e);
+        }
+        ClassRecords records = new ClassRecords(service(request, DriverManagerDataSource.class));
+        ClassRecords.Record record = records.find(course, date);
+        if (record == null) {
+            response.sendError(HttpServletResponse.SC_NOT_FOUND);
+            return;
+        }
+        byte[] pdf = ClassRecordPdf.render(record);
+        records.logDownload(course, date, session.displayName());
+        response.setContentType("application/pdf");
+        response.setHeader("Cache-Control", "no-store");
+        response.setHeader("Content-Disposition", "attachment; filename=\"class-record-" + course + "-" + date + ".pdf\"");
+        response.setContentLength(pdf.length);
+        response.getOutputStream().write(pdf);
     }
 
     private void saveSessions(HttpServletRequest request, HttpServletResponse response,
@@ -349,11 +440,64 @@ public final class AdminServlet extends HttpServlet {
                         request.getContextPath() + "/admin/sessions?course_id=" + courseId);
                 return;
             }
-            java.util.Set<Long> known = new java.util.HashSet<>();
-            for (Map<String, Object> student : roster) known.add(numericId(student.get("id")));
-            if (!known.containsAll(ids)) throw new IllegalArgumentException("One or more selected students are not in this course.");
-            repository(request).applySessionDate(courseId, ids, date, session.displayName());
-            response.sendRedirect(request.getContextPath() + "/admin/sessions?course_id=" + courseId);
+            Map<Long, String> names = new HashMap<>();
+            for (Map<String, Object> student : roster) {
+                long id = numericId(student.get("id"));
+                names.put(id, text(student.get("name"), "Student " + id));
+            }
+            if (!names.keySet().containsAll(ids)) throw new IllegalArgumentException("One or more selected students are not in this course.");
+            CanvasClient canvas = service(request, CanvasClient.class);
+            String courseName = "Course " + courseId;
+            boolean recordIncomplete = false;
+            Map<Long, String> grades = new HashMap<>();
+            try {
+                Object canvasName = canvas.course(courseId).get("name");
+                if (canvasName == null || canvasName.toString().isBlank()) recordIncomplete = true;
+                else courseName = canvasName.toString();
+                AdminRepository.CourseSettings settings = repository(request).getSettings(courseId);
+                if (settings == null) recordIncomplete = true;
+                if (settings != null && settings.inPersonAssignmentId() != null) {
+                    for (Map<String, Object> submission : canvas.submissions(courseId, settings.inPersonAssignmentId())) {
+                        if (submission.get("user_id") != null) {
+                            try {
+                                grades.put(numericId(submission.get("user_id")), text(submission.get("grade"), ""));
+                            } catch (IllegalArgumentException e) {
+                                recordIncomplete = true;
+                            }
+                        }
+                    }
+                }
+            } catch (IOException e) {
+                java.util.logging.Logger.getLogger(AdminServlet.class.getName())
+                        .log(java.util.logging.Level.WARNING, "Could not load class record details", e);
+                recordIncomplete = true;
+            }
+            if (courseName.length() > 200) {
+                courseName = "Course " + courseId;
+                recordIncomplete = true;
+            }
+            List<AdminRepository.Attendee> attendees = new ArrayList<>();
+            for (long id : ids) {
+                String name = names.get(id);
+                if (name.length() > 255) {
+                    name = "Student " + id;
+                    recordIncomplete = true;
+                }
+                String result = grades.getOrDefault(id, recordIncomplete ? "Unavailable" : "");
+                if (result.length() > 255) {
+                    result = "Unavailable";
+                    recordIncomplete = true;
+                }
+                attendees.add(new AdminRepository.Attendee(id, name, optional(request, "job_title_" + id, 200), result));
+            }
+            repository(request).applySessionDate(courseId, ids, date, session.displayName(), courseName, attendees);
+            if (recordIncomplete) {
+                page(response, HttpServletResponse.SC_OK, "Session dates saved",
+                        "Some class record details were unavailable from Canvas. Review the record and reapply the date to refresh attendee results.",
+                        request.getContextPath() + "/admin/sessions?course_id=" + courseId);
+            } else {
+                response.sendRedirect(request.getContextPath() + "/admin/sessions?course_id=" + courseId);
+            }
         } catch (IllegalArgumentException e) {
             page(response, HttpServletResponse.SC_BAD_REQUEST, "Invalid session date",
                     e.getMessage(), "/admin");
@@ -584,18 +728,16 @@ public final class AdminServlet extends HttpServlet {
         String base = request.getContextPath();
         response.setContentType("text/html;charset=UTF-8");
         response.setHeader("Cache-Control", "no-store");
-        response.getWriter().write("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Admin</title>"
-                + "<style>body{font:16px sans-serif;max-width:980px;margin:2rem auto;padding:0 1rem;color:#222}"
-                + "label{display:block;margin:1rem 0 .25rem}input,select,button{font:inherit;padding:.45rem}"
-                + "table{border-collapse:collapse;width:100%;margin:1rem 0}th,td{border:1px solid #bbb;padding:.5rem;"
-                + "text-align:left}nav,.notice{margin:1rem 0}.notice{padding:.8rem;background:#fff4d6}"
-                + "small{color:#555}</style><header><a href=\"" + h(base) + "/admin\">Admin</a> · "
+        response.getWriter().write("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+                + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Admin</title>"
+                + "<link rel=\"stylesheet\" href=\"" + h(base) + "/styles.css\"></head><body>"
+                + "<header><a href=\"" + h(base) + "/admin\">Admin</a> · "
                 + h(session.displayName()) + " · <a href=\"" + h(base) + "/admin/audit\">Audit log</a>"
                 + " · <a href=\"" + h(base) + "/admin/branding\">Branding</a>"
                 + " · <a href=\"" + h(base) + "/admin/certificates\">Certificates</a>"
                 + "<form style=\"display:inline\" method=\"post\" action=\"" + h(base)
                 + "/admin/logout\"><input type=\"hidden\" name=\"csrf\" value=\"" + h(session.csrfToken())
-                + "\"><button type=\"submit\">Log out</button></form></header>" + body + "</html>");
+                + "\"><button type=\"submit\">Log out</button></form></header><main>" + body + "</main></body></html>");
     }
 
     private static void input(StringBuilder body, String name, String label, String value) {
@@ -609,6 +751,9 @@ public final class AdminServlet extends HttpServlet {
             case "title" -> value.title();
             case "hours" -> value.hours().toPlainString();
             case "instructor" -> value.instructor();
+            case "trainerName" -> value.trainerName();
+            case "contentSummary" -> value.contentSummary();
+            case "trainerQualifications" -> value.trainerQualifications();
             case "cycle" -> value.cycle();
             case "expirationMonths" -> String.valueOf(value.expirationMonths());
             case "minimumScore" -> value.minimumScore().toPlainString();
@@ -632,6 +777,14 @@ public final class AdminServlet extends HttpServlet {
         if (value == null || value.isBlank() || value.length() > maxLength) {
             throw new IllegalArgumentException("Enter a valid " + name.replace('_', ' ') + ".");
         }
+
+        return value.trim();
+    }
+
+    private static String optional(HttpServletRequest request, String name, int maxLength) {
+        String value = request.getParameter(name);
+        if (value == null) return "";
+        if (value.length() > maxLength) throw new IllegalArgumentException(name.replace('_', ' ') + " is too long.");
         return value.trim();
     }
 

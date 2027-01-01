@@ -15,10 +15,16 @@ import java.util.Map;
 
 public class CanvasClient {
     private final AppConfig config;
+    private final AlertService alerts;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(8)).build();
 
     public CanvasClient(AppConfig config) {
+        this(config, null);
+    }
+
+    public CanvasClient(AppConfig config, AlertService alerts) {
         this.config = config;
+        this.alerts = alerts;
     }
 
     public static final class HttpError extends IOException {
@@ -32,6 +38,14 @@ public class CanvasClient {
 
     public List<Map<String, Object>> courses() throws IOException, InterruptedException {
         return getAll(config.get("api_base") + "/accounts/self/courses?per_page=100");
+    }
+
+    public Map<String, Object> course(long courseId) throws IOException, InterruptedException {
+        return getObject(config.get("api_base") + "/courses/" + courseId);
+    }
+
+    public void checkConnection() throws IOException, InterruptedException {
+        getObject(config.get("api_base") + "/users/self");
     }
 
     public List<Map<String, Object>> assignments(long courseId) throws IOException, InterruptedException {
@@ -110,6 +124,10 @@ public class CanvasClient {
                 .header("Accept", "application/json").GET().build();
         HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
         if (response.statusCode() < 200 || response.statusCode() >= 300) {
+            if (response.statusCode() == 401 && alerts != null) {
+                alerts.alert("canvas_token", "CertIssuer: Canvas token rejected",
+                        "Canvas rejected the configured API token. Check the external configuration.");
+            }
             throw new HttpError(response.statusCode());
         }
         return response;
