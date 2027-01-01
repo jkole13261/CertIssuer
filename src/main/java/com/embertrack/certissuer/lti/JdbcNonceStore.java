@@ -8,8 +8,9 @@ import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
-import java.sql.Timestamp;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.HexFormat;
 
 public final class JdbcNonceStore implements NonceStore {
@@ -25,12 +26,12 @@ public final class JdbcNonceStore implements NonceStore {
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             try (PreparedStatement prune = connection.prepareStatement(
-                    "DELETE FROM lti_used_nonces WHERE expires_at < UTC_TIMESTAMP()");
+                    "DELETE FROM lti_used_nonces WHERE expires_at < UTC_TIMESTAMP(6)");
                  PreparedStatement insert = connection.prepareStatement(
                          "INSERT INTO lti_used_nonces (nonce_hash, expires_at) VALUES (?, ?)")) {
                 prune.executeUpdate();
                 insert.setString(1, hash);
-                insert.setTimestamp(2, Timestamp.from(expiresAt));
+                insert.setObject(2, LocalDateTime.ofInstant(expiresAt, ZoneOffset.UTC));
                 insert.executeUpdate();
                 connection.commit();
             } catch (SQLException e) {

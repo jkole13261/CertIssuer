@@ -89,6 +89,16 @@ class LtiTokenValidatorTest {
     }
 
     @Test
+    void rejectsTokenWithoutLtiMessageType() throws Exception {
+        JWTClaimsSet claims = new JWTClaimsSet.Builder(validClaims(NONCE))
+                .claim("https://purl.imsglobal.org/spec/lti/claim/message_type", null)
+                .build();
+
+        assertThrows(JOSEException.class, () -> validator(signingKey).validate(token(signingKey, claims), NONCE));
+        assertEquals(0, nonceStore.consumedCount());
+    }
+
+    @Test
     void rejectsExpiredToken() throws Exception {
         JWTClaimsSet claims = new JWTClaimsSet.Builder(validClaims(NONCE))
                 .expirationTime(Date.from(Instant.now().minusSeconds(120)))
@@ -131,6 +141,8 @@ class LtiTokenValidatorTest {
                 .claim("name", "Ada Lovelace")
                 .claim("nonce", nonce)
                 .claim("https://purl.imsglobal.org/spec/lti/claim/deployment_id", "deployment-456")
+                .claim("https://purl.imsglobal.org/spec/lti/claim/message_type", "LtiResourceLinkRequest")
+                .claim("https://purl.imsglobal.org/spec/lti/claim/version", "1.3.0")
                 .claim(CLAIM_URI, canvas)
                 .build();
     }

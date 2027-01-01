@@ -32,7 +32,7 @@ public final class LtiLoginServlet extends HttpServlet {
         String targetLinkUri = request.getParameter("target_link_uri");
         String clientId = request.getParameter("client_id");
         if (!config.get("issuer").equals(issuer) || blank(loginHint) || !validTarget(config, targetLinkUri)
-                || (clientId != null && !config.get("client_id").equals(clientId))) {
+                || !config.get("client_id").equals(clientId)) {
             response.sendError(HttpServletResponse.SC_BAD_REQUEST);
             return;
         }
@@ -72,7 +72,12 @@ public final class LtiLoginServlet extends HttpServlet {
         if (messageHint != null) {
             location.append("&lti_message_hint=").append(encode(messageHint));
         }
-        response.sendRedirect(location.toString());
+        String redirectLocation = location.toString();
+        if (!isAuthorizationRedirect(config.get("auth_url"), redirectLocation)) {
+            response.sendError(HttpServletResponse.SC_BAD_REQUEST);
+            return;
+        }
+        response.sendRedirect(redirectLocation);
     }
 
     static PendingLogin consumePending(HttpSession session, String state) {
@@ -129,6 +134,20 @@ public final class LtiLoginServlet extends HttpServlet {
 
     private static int effectivePort(URI uri) {
         return uri.getPort() < 0 ? 443 : uri.getPort();
+    }
+
+    private static boolean isAuthorizationRedirect(String configuredUrl, String redirectLocation) {
+        try {
+            URI configured = URI.create(configuredUrl);
+            URI redirect = URI.create(redirectLocation);
+            return "https".equalsIgnoreCase(redirect.getScheme())
+                    && configured.getHost().equalsIgnoreCase(redirect.getHost())
+                    && effectivePort(configured) == effectivePort(redirect)
+                    && configured.getPath().equals(redirect.getPath())
+                    && redirect.getUserInfo() == null && redirect.getFragment() == null;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
     }
 
     private static String randomValue() {

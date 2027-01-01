@@ -55,9 +55,22 @@ public final class LtiTokenValidator {
             if (audiences.size() > 1 && !config.get("client_id").equals(claims.getStringClaim("azp"))) {
                 throw new JOSEException("Invalid LTI token authorized party");
             }
+            if (claims.getSubject() == null || claims.getSubject().isBlank()) {
+                throw new JOSEException("Missing LTI token subject");
+            }
+            Date issuedAt = claims.getIssueTime();
+            if (issuedAt == null || issuedAt.toInstant().isAfter(now.plusSeconds(CLOCK_SKEW_SECONDS))) {
+                throw new JOSEException("Invalid LTI token issue time");
+            }
             if (!config.get("deployment_id").equals(
                     claims.getStringClaim("https://purl.imsglobal.org/spec/lti/claim/deployment_id"))) {
                 throw new JOSEException("Invalid LTI deployment");
+            }
+            if (!"LtiResourceLinkRequest".equals(
+                    claims.getStringClaim("https://purl.imsglobal.org/spec/lti/claim/message_type"))
+                    || !"1.3.0".equals(
+                    claims.getStringClaim("https://purl.imsglobal.org/spec/lti/claim/version"))) {
+                throw new JOSEException("Unsupported LTI message");
             }
             if (!expectedNonce.equals(claims.getStringClaim("nonce"))) {
                 throw new JOSEException("Invalid LTI nonce");
@@ -65,6 +78,9 @@ public final class LtiTokenValidator {
             Date expiration = claims.getExpirationTime();
             if (expiration == null || expiration.toInstant().isBefore(now.minusSeconds(CLOCK_SKEW_SECONDS))) {
                 throw new JOSEException("Expired LTI token");
+            }
+            if (issuedAt.after(expiration)) {
+                throw new JOSEException("Invalid LTI token time range");
             }
             Date notBefore = claims.getNotBeforeTime();
             if (notBefore != null && notBefore.toInstant().isAfter(now.plusSeconds(CLOCK_SKEW_SECONDS))) {
