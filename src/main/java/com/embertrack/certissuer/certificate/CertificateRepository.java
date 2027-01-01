@@ -28,6 +28,7 @@ public final class CertificateRepository {
     }
 
     public record Branding(String department, byte[] logo, byte[] signature) {}
+    public record PrintableCertificate(String number, byte[] pdf, String verificationCode) {}
     public record Certificate(String number, long courseId, long studentId, String cycle, String studentName,
                               String title, BigDecimal hours, String instructor, String department,
                               LocalDate completion, LocalDate expiration, Long graderId, Instant gradedAt,
@@ -86,6 +87,17 @@ public final class CertificateRepository {
                      + "WHERE certificate_number=? AND course_id=? AND student_id=?")) {
             s.setString(1, number); s.setLong(2, courseId); s.setLong(3, studentId);
             try (ResultSet r = s.executeQuery()) { return r.next() ? read(r) : null; }
+        }
+    }
+
+    public PrintableCertificate findPrintable(String number) throws SQLException {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement s = c.prepareStatement("SELECT certificate_number,pdf,verification_code "
+                     + "FROM issued_certificates WHERE certificate_number=? AND revoked_at IS NULL")) {
+            s.setString(1, number);
+            try (ResultSet r = s.executeQuery()) {
+                return r.next() ? new PrintableCertificate(r.getString(1), r.getBytes(2), r.getString(3)) : null;
+            }
         }
     }
 
