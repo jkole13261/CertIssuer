@@ -18,6 +18,7 @@ public final class ConfigListener implements ServletContextListener {
     public void contextInitialized(ServletContextEvent event) {
         try {
             AppConfig config = AppConfig.loadFromEnvironment();
+            Class.forName("com.mysql.cj.jdbc.Driver");
             DriverManagerDataSource dataSource = new DriverManagerDataSource(
                     config.get("db.url"), config.get("db.user"), config.get("db.pass"));
             event.getServletContext().setAttribute(AppConfig.class.getName(), config);

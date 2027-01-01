@@ -1,14 +1,19 @@
 package com.embertrack.certissuer.admin;
 
 import com.embertrack.certissuer.config.DriverManagerDataSource;
+import com.embertrack.certissuer.certificate.CertificatePdf;
+import com.embertrack.certissuer.certificate.CertificateRepository;
 import jakarta.servlet.ServletException;
+import jakarta.servlet.annotation.MultipartConfig;
 import jakarta.servlet.annotation.WebServlet;
 import jakarta.servlet.http.HttpServlet;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import jakarta.servlet.http.Part;
 import org.owasp.encoder.Encode;
 
 import java.io.IOException;
+import java.io.ByteArrayInputStream;
 import java.math.BigDecimal;
 import java.sql.SQLException;
 import java.time.LocalDate;
@@ -16,8 +21,12 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import javax.imageio.ImageIO;
+import javax.imageio.ImageReader;
+import javax.imageio.stream.ImageInputStream;
 
 @WebServlet(urlPatterns = {"/admin", "/admin/*"})
+@MultipartConfig(maxFileSize = 2097152, maxRequestSize = 4300000)
 public final class AdminServlet extends HttpServlet {
     private static final int PAGE_SIZE = 25;
 
@@ -48,6 +57,12 @@ public final class AdminServlet extends HttpServlet {
                 showSessions(request, response, session);
             } else if ("/audit".equals(path)) {
                 showAudit(request, response, session);
+            } else if ("/branding".equals(path)) {
+                showBranding(request, response, session);
+            } else if ("/preview".equals(path)) {
+                preview(request, response);
+            } else if ("/certificates".equals(path)) {
+                showCertificates(request, response, session);
             } else {
                 showCourses(request, response, session);
             }
@@ -65,13 +80,21 @@ public final class AdminServlet extends HttpServlet {
     @Override
     protected void doPost(HttpServletRequest request, HttpServletResponse response)
             throws ServletException, IOException {
+        request.setCharacterEncoding("UTF-8");
         AdminSessionStore sessions = service(request, AdminSessionStore.class);
         AdminSessionStore.AdminSession session = sessions.get(request, response);
         if (session == null) {
             response.sendRedirect(request.getContextPath() + "/admin/login");
             return;
         }
-        if (!AdminSessionStore.validCsrf(session, request.getParameter("csrf"))) {
+        String csrf;
+        try {
+            csrf = request.getParameter("csrf");
+        } catch (IllegalStateException e) {
+            page(response, 413, "Upload too large", "Each image must be at most 2 MB.", "/admin/branding");
+            return;
+        }
+        if (!AdminSessionStore.validCsrf(session, csrf)) {
             page(response, HttpServletResponse.SC_FORBIDDEN, "Request rejected",
                     "The security token was missing or invalid. Reload the page and try again.", "/admin");
             return;
@@ -92,6 +115,10 @@ public final class AdminServlet extends HttpServlet {
                 saveCourse(request, response, session);
             } else if ("/sessions".equals(path)) {
                 saveSessions(request, response, session);
+            } else if ("/branding".equals(path)) {
+                saveBranding(request, response, session);
+            } else if ("/revoke".equals(path)) {
+                revoke(request, response, session);
             } else {
                 response.sendError(HttpServletResponse.SC_NOT_FOUND);
             }
@@ -343,6 +370,143 @@ public final class AdminServlet extends HttpServlet {
         render(request, response, session, body.toString());
     }
 
+    private void showBranding(HttpServletRequest request, HttpServletResponse response,
+                              AdminSessionStore.AdminSession session) throws SQLException, IOException {
+        CertificateRepository.Branding branding = certificates(request).branding();
+        StringBuilder body = new StringBuilder("<h1>Certificate branding</h1><form method=\"post\" "
+                + "enctype=\"multipart/form-data\" action=\"").append(h(request.getContextPath()))
+                .append("/admin/branding\"><input type=\"hidden\" name=\"csrf\" value=\"")
+                .append(h(session.csrfToken())).append("\">");
+        input(body, "department", "Department name", branding == null ? "" : branding.department());
+        body.append("<label>Logo (PNG or JPG, maximum 2 MB)</label><input type=\"file\" name=\"logo\" "
+                + "accept=\"image/png,image/jpeg\"").append(branding == null ? " required" : "").append(">")
+                .append("<label>Instructor signature (PNG or JPG, maximum 2 MB)</label>"
+                + "<input type=\"file\" name=\"signature\" accept=\"image/png,image/jpeg\"")
+                .append(branding == null ? " required" : "").append("><p>Leave images empty to keep existing files.</p>"
+                + "<button type=\"submit\">Save branding</button></form>");
+        if (branding != null) body.append("<p><a href=\"").append(h(request.getContextPath()))
+                .append("/admin/preview\">Download SAMPLE preview</a></p>");
+        render(request, response, session, body.toString());
+    }
+
+    private void saveBranding(HttpServletRequest request, HttpServletResponse response,
+                              AdminSessionStore.AdminSession session) throws SQLException, IOException, ServletException {
+        try {
+            String department = required(request, "department", 200);
+            CertificateRepository repository = certificates(request);
+            CertificateRepository.Branding previous = repository.branding();
+            byte[] logo = image(request.getPart("logo"), previous == null ? null : previous.logo());
+            byte[] signature = image(request.getPart("signature"), previous == null ? null : previous.signature());
+            repository.saveBranding(new CertificateRepository.Branding(department, logo, signature), session.subject());
+            response.sendRedirect(request.getContextPath() + "/admin/branding");
+        } catch (IllegalArgumentException e) {
+            page(response, HttpServletResponse.SC_BAD_REQUEST, "Invalid branding", e.getMessage(),
+                    request.getContextPath() + "/admin/branding");
+        } catch (IllegalStateException e) {
+            page(response, 413, "Upload too large", "Each image must be at most 2 MB.",
+                    request.getContextPath() + "/admin/branding");
+        }
+    }
+
+    static byte[] image(Part part, byte[] previous) throws IOException {
+        if (part == null || part.getSize() == 0) {
+            if (previous == null) throw new IllegalArgumentException("Both a logo and a signature are required.");
+            return previous;
+        }
+        if (part.getSize() > 2_097_152) throw new IllegalArgumentException("Each image must be at most 2 MB.");
+        byte[] bytes;
+        try (var in = part.getInputStream()) { bytes = in.readNBytes(2_097_153); }
+        if (bytes.length > 2_097_152) throw new IllegalArgumentException("Each image must be at most 2 MB.");
+        try (ImageInputStream stream = ImageIO.createImageInputStream(new ByteArrayInputStream(bytes))) {
+            var readers = ImageIO.getImageReaders(stream);
+            if (!readers.hasNext()) throw new IllegalArgumentException("Images must be valid PNG or JPG files.");
+            ImageReader reader = readers.next();
+            try {
+                String format = reader.getFormatName();
+                if (!"PNG".equalsIgnoreCase(format) && !"JPEG".equalsIgnoreCase(format))
+                    throw new IllegalArgumentException("Images must be valid PNG or JPG files.");
+                reader.setInput(stream);
+                int width = reader.getWidth(0), height = reader.getHeight(0);
+                if (width <= 0 || height <= 0 || (long) width * height > 16_000_000)
+                    throw new IllegalArgumentException("Image dimensions are too large.");
+                if (reader.read(0) == null) throw new IllegalArgumentException("Image could not be decoded.");
+            } finally {
+                reader.dispose();
+            }
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Images must be valid PNG or JPG files.", e);
+        }
+        return bytes;
+    }
+
+    private void preview(HttpServletRequest request, HttpServletResponse response) throws SQLException, IOException {
+        CertificateRepository.Branding branding = certificates(request).branding();
+        if (branding == null) {
+            page(response, HttpServletResponse.SC_BAD_REQUEST, "Branding required",
+                    "Save a department, logo and signature before previewing.", request.getContextPath() + "/admin/branding");
+            return;
+        }
+        LocalDate today = LocalDate.now();
+        CertificateRepository.Certificate sample = new CertificateRepository.Certificate("SAMPLE", 0, 0, "SAMPLE",
+                "Sample Student", "Sample Course", new BigDecimal("8"), "Sample Instructor", branding.department(),
+                today, today.plusYears(1), null, null, null, false, null);
+        response.setContentType("application/pdf");
+        response.setHeader("Cache-Control", "no-store");
+        response.setHeader("Content-Disposition", "inline; filename=\"sample.pdf\"");
+        response.getOutputStream().write(CertificatePdf.render(sample, branding, true));
+    }
+
+    private void showCertificates(HttpServletRequest request, HttpServletResponse response,
+                                  AdminSessionStore.AdminSession session) throws SQLException, IOException {
+        String query = request.getParameter("q");
+        if (query == null) query = "";
+        if (query.length() > 200) throw new IllegalArgumentException("Search is too long");
+        int page = parsePage(request.getParameter("page"));
+        List<CertificateRepository.Certificate> results = certificates(request).search(query, page);
+        StringBuilder body = new StringBuilder("<h1>Issued certificates</h1><form method=\"get\"><label>Search "
+                + "<input name=\"q\" value=\"").append(h(query)).append("\"></label><button>Search</button></form>")
+                .append("<table><tr><th>Number</th><th>Student</th>"
+                        + "<th>Course</th><th>Cycle</th><th>Status</th><th>Revoke</th></tr>");
+        for (CertificateRepository.Certificate c : results.subList(0, Math.min(200, results.size()))) {
+            body.append("<tr><td>").append(h(c.number())).append("</td><td>").append(h(c.studentName()))
+                    .append(" (").append(c.studentId()).append(")</td><td>").append(h(c.title()))
+                    .append(" (").append(c.courseId()).append(")</td><td>").append(h(c.cycle()))
+                    .append("</td><td>").append(c.revoked() ? "Revoked: " + h(c.revocationReason()) : "Issued")
+                    .append("</td><td>");
+            if (!c.revoked()) body.append("<form method=\"post\" action=\"").append(h(request.getContextPath()))
+                    .append("/admin/revoke\"><input type=\"hidden\" name=\"csrf\" value=\"").append(h(session.csrfToken()))
+                    .append("\"><input type=\"hidden\" name=\"number\" value=\"").append(h(c.number()))
+                    .append("\"><label>Reason <input required maxlength=\"850\" name=\"reason\"></label>"
+                            + "<button type=\"submit\">Revoke</button></form>");
+            body.append("</td></tr>");
+        }
+        body.append("</table><nav>");
+        String queryString = "?q=" + Encode.forUriComponent(query) + "&amp;page=";
+        if (page > 1) body.append("<a href=\"").append(queryString).append(page - 1).append("\">Previous</a> ");
+        body.append("Page ").append(page);
+        if (results.size() > 200 && page < Integer.MAX_VALUE)
+            body.append(" <a href=\"").append(queryString).append(page + 1).append("\">Next</a>");
+        body.append("</nav>");
+        render(request, response, session, body.toString());
+    }
+
+    private void revoke(HttpServletRequest request, HttpServletResponse response, AdminSessionStore.AdminSession session)
+            throws SQLException, IOException {
+        try {
+            String number = required(request, "number", 36);
+            String reason = required(request, "reason", 850);
+            if (!certificates(request).revoke(number, reason, session.subject())) {
+                page(response, HttpServletResponse.SC_NOT_FOUND, "Certificate not found",
+                        "The certificate does not exist or is already revoked.", request.getContextPath() + "/admin/certificates");
+                return;
+            }
+            response.sendRedirect(request.getContextPath() + "/admin/certificates");
+        } catch (IllegalArgumentException e) {
+            page(response, HttpServletResponse.SC_BAD_REQUEST, "Invalid revocation", e.getMessage(),
+                    request.getContextPath() + "/admin/certificates");
+        }
+    }
+
     private void render(HttpServletRequest request, HttpServletResponse response,
                         AdminSessionStore.AdminSession session, String body)
             throws IOException {
@@ -356,6 +520,8 @@ public final class AdminServlet extends HttpServlet {
                 + "text-align:left}nav,.notice{margin:1rem 0}.notice{padding:.8rem;background:#fff4d6}"
                 + "small{color:#555}</style><header><a href=\"" + h(base) + "/admin\">Admin</a> · "
                 + h(session.displayName()) + " · <a href=\"" + h(base) + "/admin/audit\">Audit log</a>"
+                + " · <a href=\"" + h(base) + "/admin/branding\">Branding</a>"
+                + " · <a href=\"" + h(base) + "/admin/certificates\">Certificates</a>"
                 + "<form style=\"display:inline\" method=\"post\" action=\"" + h(base)
                 + "/admin/logout\"><input type=\"hidden\" name=\"csrf\" value=\"" + h(session.csrfToken())
                 + "\"><button type=\"submit\">Log out</button></form></header>" + body + "</html>");
@@ -458,5 +624,9 @@ public final class AdminServlet extends HttpServlet {
 
     private static AdminRepository repository(HttpServletRequest request) {
         return new AdminRepository(service(request, DriverManagerDataSource.class));
+    }
+
+    private static CertificateRepository certificates(HttpServletRequest request) {
+        return new CertificateRepository(service(request, DriverManagerDataSource.class));
     }
 }

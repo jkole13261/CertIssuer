@@ -22,6 +22,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 
 class LtiTokenValidatorTest {
     private static final String NONCE = "nonce-for-test";
@@ -67,6 +69,16 @@ class LtiTokenValidatorTest {
         assertEquals("user-17", launch.canvasUserId());
         assertEquals("course-42", launch.canvasCourseId());
         assertEquals(1, nonceStore.consumedCount());
+        assertFalse(launch.learner());
+    }
+
+    @Test
+    void retainsOnlyTheSignedLearnerRole() throws Exception {
+        JWTClaimsSet claims = new JWTClaimsSet.Builder(validClaims(NONCE))
+                .claim("https://purl.imsglobal.org/spec/lti/claim/roles",
+                        java.util.List.of("http://purl.imsglobal.org/vocab/lis/v2/membership#Learner"))
+                .build();
+        assertTrue(validator(signingKey).validate(token(signingKey, claims), NONCE).learner());
     }
 
     @Test

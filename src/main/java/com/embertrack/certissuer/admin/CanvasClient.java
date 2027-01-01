@@ -2,6 +2,7 @@ package com.embertrack.certissuer.admin;
 
 import com.embertrack.certissuer.config.AppConfig;
 import com.nimbusds.jose.util.JSONArrayUtils;
+import com.nimbusds.jose.util.JSONObjectUtils;
 
 import java.io.IOException;
 import java.net.URI;
@@ -12,7 +13,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
-public final class CanvasClient {
+public class CanvasClient {
     private final AppConfig config;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(8)).build();
 
@@ -45,26 +46,33 @@ public final class CanvasClient {
                 + "/submissions?include%5B%5D=user&per_page=100");
     }
 
+    public Map<String, Object> courseProgress(long courseId, long studentId)
+            throws IOException, InterruptedException {
+        return getObject(config.get("api_base") + "/courses/" + courseId + "/users/" + studentId + "/progress");
+    }
+
+    public Map<String, Object> submission(long courseId, long assignmentId, long studentId)
+            throws IOException, InterruptedException {
+        return getObject(config.get("api_base") + "/courses/" + courseId + "/assignments/" + assignmentId
+                + "/submissions/" + studentId);
+    }
+
+    private Map<String, Object> getObject(String url) throws IOException, InterruptedException {
+        HttpResponse<String> response = get(url);
+        try {
+            return JSONObjectUtils.parse(response.body());
+        } catch (java.text.ParseException e) {
+            throw new IOException("Canvas returned invalid object data", e);
+        }
+    }
+
     private List<Map<String, Object>> getAll(String startUrl) throws IOException, InterruptedException {
-        URI apiBase = URI.create(config.get("api_base"));
         String next = startUrl;
         List<Map<String, Object>> values = new ArrayList<>();
         int pages = 0;
         while (next != null) {
             if (++pages > 1000) throw new IOException("Canvas pagination exceeded the safety limit");
-            URI uri = URI.create(next);
-            if (!"https".equalsIgnoreCase(uri.getScheme())
-                    || !apiBase.getHost().equalsIgnoreCase(uri.getHost())
-                    || effectivePort(uri) != effectivePort(apiBase)) {
-                throw new IOException("Canvas returned an unsafe pagination URL");
-            }
-            HttpRequest request = HttpRequest.newBuilder(uri).timeout(java.time.Duration.ofSeconds(15))
-                    .header("Authorization", "Bearer " + config.get("canvas.api_token"))
-                    .header("Accept", "application/json").GET().build();
-            HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                throw new IOException("Canvas API returned HTTP " + response.statusCode());
-            }
+            HttpResponse<String> response = get(next);
             final List<Object> list;
             try {
                 list = JSONArrayUtils.parse(response.body());
@@ -78,6 +86,24 @@ public final class CanvasClient {
             next = nextLink(response.headers().allValues("Link"));
         }
         return values;
+    }
+
+    private HttpResponse<String> get(String url) throws IOException, InterruptedException {
+        URI apiBase = URI.create(config.get("api_base"));
+        URI uri = URI.create(url);
+        if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null
+                || !apiBase.getHost().equalsIgnoreCase(uri.getHost())
+                || effectivePort(uri) != effectivePort(apiBase)) {
+            throw new IOException("Canvas returned an unsafe URL");
+        }
+        HttpRequest request = HttpRequest.newBuilder(uri).timeout(java.time.Duration.ofSeconds(15))
+                .header("Authorization", "Bearer " + config.get("canvas.api_token"))
+                .header("Accept", "application/json").GET().build();
+        HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() < 200 || response.statusCode() >= 300) {
+            throw new IOException("Canvas API returned HTTP " + response.statusCode());
+        }
+        return response;
     }
 
     private static String nextLink(List<String> headers) {
