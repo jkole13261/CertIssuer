@@ -63,6 +63,8 @@ public final class AdminServlet extends HttpServlet {
                 preview(request, response);
             } else if ("/certificates".equals(path)) {
                 showCertificates(request, response, session);
+            } else if ("/certificate-print".equals(path)) {
+                printCertificate(request, response);
             } else if ("/export".equals(path)) {
                 exportCertificates(request, response);
             } else if ("/class-record".equals(path)) {
@@ -621,7 +623,9 @@ public final class AdminServlet extends HttpServlet {
                     .append(" (").append(c.courseId()).append(")</td><td>").append(h(c.cycle()))
                     .append("</td><td>").append(c.revoked() ? "Revoked: " + h(c.revocationReason()) : "Issued")
                     .append("</td><td>");
-            if (!c.revoked()) body.append("<form method=\"post\" action=\"").append(h(request.getContextPath()))
+            if (!c.revoked()) body.append("<a href=\"").append(h(request.getContextPath()))
+                    .append("/admin/certificate-print?number=").append(Encode.forUriComponent(c.number()))
+                    .append("\">Open PDF to print</a><form method=\"post\" action=\"").append(h(request.getContextPath()))
                     .append("/admin/revoke\"><input type=\"hidden\" name=\"csrf\" value=\"").append(h(session.csrfToken()))
                     .append("\"><input type=\"hidden\" name=\"number\" value=\"").append(h(c.number()))
                     .append("\"><label>Reason <input required maxlength=\"850\" name=\"reason\"></label>"
@@ -655,6 +659,23 @@ public final class AdminServlet extends HttpServlet {
                 .append("<label>To completion date <input required type=\"date\" name=\"to\"></label>")
                 .append("<button>Export</button></form>");
         render(request, response, session, body.toString());
+    }
+
+    private void printCertificate(HttpServletRequest request, HttpServletResponse response)
+            throws SQLException, IOException {
+        String number = required(request, "number", 36);
+        CertificateRepository.PrintableCertificate certificate = certificates(request).findPrintable(number);
+        if (certificate == null) {
+            response.sendError(HttpServletResponse.SC_NOT_FOUND);
+            return;
+        }
+        byte[] pdf = CertificatePdf.withVerification(
+                certificate.pdf(), certificate.number(), certificate.verificationCode());
+        response.setContentType("application/pdf");
+        response.setHeader("Cache-Control", "no-store");
+        response.setHeader("Content-Disposition", "inline; filename=\"certificate.pdf\"");
+        response.setContentLength(pdf.length);
+        response.getOutputStream().write(pdf);
     }
 
     private void exportCertificates(HttpServletRequest request, HttpServletResponse response)

@@ -59,6 +59,10 @@ are interpreted in the offset returned by Canvas; in-person courses use the
 admin-entered session date. A course must have at least one Canvas completion
 requirement, including for in-person training.
 
+Admins can open an issued certificate's PDF from the Certificates page and
+print it using the browser's PDF viewer. Revoked certificates cannot be opened
+for printing; reissue one first when appropriate.
+
 Back up the database and stop the application before applying the Phase 4
 migration; it backfills random verification codes and changes the certificate
 uniqueness constraint. The migration requires MySQL's `RANDOM_BYTES` support.
