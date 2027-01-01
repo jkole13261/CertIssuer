@@ -1,5 +1,9 @@
 package com.embertrack.certissuer.certificate;
 
+import com.google.zxing.BinaryBitmap;
+import com.google.zxing.RGBLuminanceSource;
+import com.google.zxing.common.HybridBinarizer;
+import com.google.zxing.qrcode.QRCodeReader;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
 import org.apache.pdfbox.text.PDFTextStripper;
@@ -17,6 +21,34 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static org.junit.jupiter.api.Assertions.*;
 
 class CertificatePdfTest {
+    @Test void downloadedPdfContainsScannableVerificationLink() throws Exception {
+        var branding = new CertificateRepository.Branding("Department", image(), image());
+        var certificate = new CertificateRepository.Certificate("original", 1, 2, "cycle", "Student", "Course",
+                BigDecimal.ONE, "Instructor", "Department", LocalDate.now(), LocalDate.now().plusDays(1),
+                null, null, null, false, null);
+        String code = VerificationCodes.generate();
+        byte[] pdfBytes = CertificatePdf.withVerification(CertificatePdf.render(certificate, branding, false),
+                "replacement", code);
+        try (var pdf = Loader.loadPDF(pdfBytes)) {
+            String url = "https://certs.embertrack.com/verify/" + code;
+            assertTrue(new PDFTextStripper().getText(pdf).contains(url));
+            var link = (org.apache.pdfbox.pdmodel.interactive.annotation.PDAnnotationLink)
+                    pdf.getPage(0).getAnnotations().get(0);
+            assertEquals(url, ((org.apache.pdfbox.pdmodel.interactive.action.PDActionURI) link.getAction()).getURI());
+            boolean found = false;
+            for (var name : pdf.getPage(0).getResources().getXObjectNames()) {
+                if (!(pdf.getPage(0).getResources().getXObject(name) instanceof PDImageXObject object)) continue;
+                BufferedImage img = object.getImage();
+                if (img.getWidth() != 128) continue;
+                int[] pixels = img.getRGB(0, 0, img.getWidth(), img.getHeight(), null, 0, img.getWidth());
+                var luminance = new RGBLuminanceSource(img.getWidth(), img.getHeight(), pixels);
+                assertEquals(url, new QRCodeReader().decode(new BinaryBitmap(new HybridBinarizer(luminance))).getText());
+                found = true;
+            }
+            assertTrue(found);
+        }
+    }
+
     @Test void embedsUnicodeAndFitsLongNamesOnLandscapeLetter() throws Exception {
         String name = "Élodie García ".repeat(20).trim();
         var branding = new CertificateRepository.Branding("Département", image(), image());

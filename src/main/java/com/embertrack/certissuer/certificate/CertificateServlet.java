@@ -65,7 +65,8 @@ public final class CertificateServlet extends HttpServlet {
                 }
                 response.setContentType("application/pdf");
                 response.setHeader("Content-Disposition", "attachment; filename=\"certificate.pdf\"");
-                response.getOutputStream().write(certificate.pdf());
+                response.getOutputStream().write(CertificatePdf.withVerification(
+                        certificate.pdf(), certificate.number(), repository.verificationCode(number)));
                 return;
             }
             show(request, response, launch, courseId, studentId, repository, dataSource);
@@ -114,7 +115,7 @@ public final class CertificateServlet extends HttpServlet {
                 current = repository.insert(new CertificateRepository.Certificate(draft.number(), courseId, studentId,
                         draft.cycle(), draft.studentName(), draft.title(), draft.hours(), draft.instructor(),
                         draft.department(), draft.completion(), draft.expiration(), draft.graderId(), draft.gradedAt(),
-                        pdf, false, null));
+                        pdf, false, null), settings);
             } else {
                 body.append("<h2>Requirements</h2><ul>");
                 for (Eligibility.Check check : result.checks()) {

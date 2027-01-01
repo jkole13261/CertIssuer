@@ -21,6 +21,15 @@ public class CanvasClient {
         this.config = config;
     }
 
+    public static final class HttpError extends IOException {
+        private final int status;
+        public HttpError(int status) {
+            super("Canvas API returned HTTP " + status);
+            this.status = status;
+        }
+        public int status() { return status; }
+    }
+
     public List<Map<String, Object>> courses() throws IOException, InterruptedException {
         return getAll(config.get("api_base") + "/accounts/self/courses?per_page=100");
     }
@@ -101,7 +110,7 @@ public class CanvasClient {
                 .header("Accept", "application/json").GET().build();
         HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
         if (response.statusCode() < 200 || response.statusCode() >= 300) {
-            throw new IOException("Canvas API returned HTTP " + response.statusCode());
+            throw new HttpError(response.statusCode());
         }
         return response;
     }

@@ -76,6 +76,12 @@ public final class LtiLoginServlet extends HttpServlet {
         response.getWriter().write(authForm(config.get("auth_url"), parameters));
     }
 
+    @Override
+    protected void doPost(HttpServletRequest request, HttpServletResponse response)
+            throws ServletException, IOException {
+        doGet(request, response);
+    }
+
     static PendingLogin consumePending(HttpSession session, String state) {
         if (session == null || blank(state)) {
             return null;

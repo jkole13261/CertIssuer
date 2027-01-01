@@ -1,5 +1,6 @@
 package com.embertrack.certissuer.certificate;
 
+import com.embertrack.certissuer.admin.AdminRepository;
 import javax.sql.DataSource;
 import java.math.BigDecimal;
 import java.sql.Connection;
@@ -14,6 +15,7 @@ import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.List;
 import java.util.TimeZone;
+import java.util.UUID;
 
 public final class CertificateRepository {
     private final DataSource dataSource;
@@ -72,7 +74,7 @@ public final class CertificateRepository {
     public Certificate findCycle(long courseId, long studentId, String cycle) throws SQLException {
         try (Connection c = dataSource.getConnection();
              PreparedStatement s = c.prepareStatement("SELECT * FROM issued_certificates "
-                     + "WHERE course_id=? AND student_id=? AND training_cycle=?")) {
+                     + "WHERE course_id=? AND student_id=? AND training_cycle=? ORDER BY id DESC LIMIT 1")) {
             s.setLong(1, courseId); s.setLong(2, studentId); s.setString(3, cycle);
             try (ResultSet r = s.executeQuery()) { return r.next() ? read(r) : null; }
         }
@@ -84,6 +86,15 @@ public final class CertificateRepository {
                      + "WHERE certificate_number=? AND course_id=? AND student_id=?")) {
             s.setString(1, number); s.setLong(2, courseId); s.setLong(3, studentId);
             try (ResultSet r = s.executeQuery()) { return r.next() ? read(r) : null; }
+        }
+    }
+
+    public String verificationCode(String number) throws SQLException {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement s = c.prepareStatement(
+                     "SELECT verification_code FROM issued_certificates WHERE certificate_number=?")) {
+            s.setString(1, number);
+            try (ResultSet r = s.executeQuery()) { return r.next() ? r.getString(1) : null; }
         }
     }
 
@@ -118,9 +129,15 @@ public final class CertificateRepository {
     }
 
     public Certificate insert(Certificate value) throws SQLException {
+        return insert(value, null);
+    }
+
+    public Certificate insert(Certificate value, AdminRepository.CourseSettings settings) throws SQLException {
         String sql = "INSERT INTO issued_certificates (certificate_number,course_id,student_id,training_cycle,"
                 + "student_name,certificate_title,hours,instructor_name,department_name,completion_date,"
-                + "expiration_date,grader_id,graded_at,pdf,issued_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)";
+                + "expiration_date,grader_id,graded_at,pdf,issued_at,verification_code,"
+                + "grade_assignment_id,grade_minimum_score,grade_snapshot) "
+                + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,?,?,?,?)";
         try (Connection c = dataSource.getConnection(); PreparedStatement s = c.prepareStatement(sql)) {
             s.setString(1, value.number()); s.setLong(2, value.courseId()); s.setLong(3, value.studentId());
             s.setString(4, value.cycle()); s.setString(5, value.studentName()); s.setString(6, value.title());
@@ -130,6 +147,13 @@ public final class CertificateRepository {
             if (value.gradedAt() == null) s.setNull(13, java.sql.Types.TIMESTAMP);
             else s.setTimestamp(13, Timestamp.from(value.gradedAt()), utc());
             s.setBytes(14, value.pdf());
+            s.setString(15, VerificationCodes.generate());
+            if (settings == null || settings.onlineOnly() || settings.inPersonAssignmentId() == null)
+                s.setNull(16, java.sql.Types.BIGINT);
+            else s.setLong(16, settings.inPersonAssignmentId());
+            if (settings == null || settings.onlineOnly()) s.setNull(17, java.sql.Types.DECIMAL);
+            else s.setBigDecimal(17, settings.minimumScore());
+            s.setBoolean(18, settings != null);
             s.executeUpdate();
             return value;
         } catch (SQLException e) {
@@ -158,6 +182,80 @@ public final class CertificateRepository {
                 throw e;
             }
         }
+    }
+
+    public boolean reissue(String number, String actor) throws SQLException {
+        try (Connection c = dataSource.getConnection()) {
+            c.setAutoCommit(false);
+            try {
+                long id;
+                try (PreparedStatement s = c.prepareStatement("SELECT id FROM issued_certificates "
+                        + "WHERE certificate_number=? AND revoked_at IS NOT NULL FOR UPDATE")) {
+                    s.setString(1, number);
+                    try (ResultSet r = s.executeQuery()) {
+                        if (!r.next()) { c.rollback(); return false; }
+                        id = r.getLong(1);
+                    }
+                }
+                try (PreparedStatement s = c.prepareStatement(
+                        "SELECT id FROM issued_certificates WHERE reissued_from=?")) {
+                    s.setLong(1, id);
+                    try (ResultSet r = s.executeQuery()) {
+                        if (r.next()) { c.rollback(); return false; }
+                    }
+                }
+                String newNumber = UUID.randomUUID().toString();
+                try (PreparedStatement s = c.prepareStatement("INSERT INTO issued_certificates "
+                        + "(certificate_number,course_id,student_id,training_cycle,student_name,certificate_title,"
+                        + "hours,instructor_name,department_name,completion_date,expiration_date,grader_id,graded_at,"
+                        + "pdf,issued_at,verification_code,reissued_from,grade_assignment_id,grade_minimum_score,"
+                        + "grade_snapshot) SELECT ?,course_id,student_id,training_cycle,student_name,certificate_title,"
+                        + "hours,instructor_name,department_name,completion_date,expiration_date,grader_id,graded_at,"
+                        + "pdf,CURRENT_TIMESTAMP,?,id,grade_assignment_id,grade_minimum_score,grade_snapshot "
+                        + "FROM issued_certificates WHERE id=?")) {
+                    s.setString(1, newNumber); s.setString(2, VerificationCodes.generate()); s.setLong(3, id);
+                    if (s.executeUpdate() != 1) throw new SQLException("Certificate disappeared during reissue");
+                }
+                audit(c, "certificate_reissued", null, "certificate=" + newNumber + "; previous=" + number, actor);
+                c.commit();
+                return true;
+            } catch (SQLException e) {
+                try { c.rollback(); } catch (SQLException rollback) { e.addSuppressed(rollback); }
+                throw e;
+            }
+        }
+    }
+
+    public List<Certificate> export(long courseId, LocalDate from, LocalDate to) throws SQLException {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement s = c.prepareStatement("SELECT " + LIST_COLUMNS + " FROM issued_certificates "
+                     + "WHERE course_id=? AND completion_date BETWEEN ? AND ? ORDER BY completion_date,id")) {
+            s.setLong(1, courseId); s.setDate(2, Date.valueOf(from)); s.setDate(3, Date.valueOf(to));
+            return list(s);
+        }
+    }
+
+    public List<Certificate> expiring(LocalDate today) throws SQLException {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement s = c.prepareStatement("SELECT " + LIST_COLUMNS + " FROM issued_certificates "
+                     + "WHERE revoked_at IS NULL AND expiration_date BETWEEN ? AND ? ORDER BY expiration_date,id")) {
+            s.setDate(1, Date.valueOf(today)); s.setDate(2, Date.valueOf(today.plusDays(60)));
+            return list(s);
+        }
+    }
+
+    public record GradeFlag(String number, String student, String title, String flag) {}
+
+    public List<GradeFlag> gradeFlags() throws SQLException {
+        List<GradeFlag> values = new ArrayList<>();
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement s = c.prepareStatement("SELECT certificate_number,student_name,certificate_title,grade_flag "
+                     + "FROM issued_certificates WHERE grade_flag IS NOT NULL AND revoked_at IS NULL "
+                     + "AND expiration_date >= CURRENT_DATE ORDER BY student_name");
+             ResultSet r = s.executeQuery()) {
+            while (r.next()) values.add(new GradeFlag(r.getString(1), r.getString(2), r.getString(3), r.getString(4)));
+        }
+        return values;
     }
 
     private static Certificate read(ResultSet r) throws SQLException {
