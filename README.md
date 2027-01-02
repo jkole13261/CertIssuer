@@ -82,6 +82,11 @@ forwarded headers. For multiple instances, also enforce a shared per-IP limit
 at the trusted proxy. Use matching server and MySQL time zones for date-based
 status and monitoring.
 
+Anyone with a verification link can download the corresponding valid
+certificate PDF, including its details and artwork. Treat the link as a
+bearer credential when sharing it. Revoked or expired certificates remain
+verifiable but cannot be downloaded through this page.
+
 The grade monitor checks active in-person certificates at most once per
 database calendar day while the application is running. It logs Canvas
 failures, preserves existing flags, and retries on the next day; it never

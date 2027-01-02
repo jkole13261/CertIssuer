@@ -1,0 +1,42 @@
+:root {
+    font-family: system-ui, sans-serif;
+    color: #1d2b3a;
+    background: #f3f6fa;
+    line-height: 1.5;
+}
+
+* { box-sizing: border-box; }
+
+body {
+    margin: 0;
+    padding: 2rem 1rem;
+}
+
+.verification-card {
+    max-width: 38rem;
+    margin: 2rem auto;
+    padding: 2rem;
+    background: #fff;
+    border: 1px solid #dce4ec;
+    border-radius: .75rem;
+    box-shadow: 0 8px 24px #19395812;
+}
+
+.eyebrow { color: #52677b; font-size: .85rem; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; }
+h1 { color: #193958; line-height: 1.2; margin: .25rem 0 1rem; }
+.status { display: inline-block; padding: .3rem .8rem; border-radius: 2rem; font-weight: 700; }
+.status-valid { color: #135c35; background: #e4f6ea; }
+.status-expired { color: #714a00; background: #fff4d6; }
+.status-revoked { color: #842626; background: #fbe8e8; }
+dl { margin: 1.5rem 0; }
+dl div { padding: .75rem 0; border-bottom: 1px solid #e3eaf0; overflow-wrap: anywhere; }
+dt { color: #52677b; font-size: .85rem; font-weight: 600; }
+dd { margin: .15rem 0 0; }
+.download { display: inline-block; padding: .65rem 1rem; border-radius: .3rem; background: #165887; color: #fff; font-weight: 600; text-decoration: none; }
+.download:hover { background: #0c4067; }
+.download:focus-visible { outline: 3px solid #dd9700; outline-offset: 3px; }
+
+@media (max-width: 600px) {
+    body { padding: 1rem; }
+    .verification-card { margin: 0 auto; padding: 1.25rem; }
+}
