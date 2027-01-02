@@ -5,12 +5,15 @@ import com.embertrack.certissuer.admin.CanvasClient;
 import com.embertrack.certissuer.config.DriverManagerDataSource;
 import jakarta.servlet.ServletConfig;
 import jakarta.servlet.ServletContext;
+import jakarta.servlet.ServletOutputStream;
+import jakarta.servlet.WriteListener;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 
 import java.io.IOException;
+import java.io.ByteArrayOutputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.lang.reflect.Proxy;
@@ -23,6 +26,10 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicInteger;
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
+import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.text.PDFTextStripper;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -58,6 +65,7 @@ class VerificationIntegrationTest {
             s.setDate(1, java.sql.Date.valueOf(today.minusDays(1))); s.setString(2, certificate.number());
             s.executeUpdate();
         }
+
         assertTrue(invoke(servlet, code).body().toString().contains("Expired"));
         assertTrue(repo.revoke(certificate.number(), "Incorrect", "admin"));
         assertTrue(invoke(servlet, code).body().toString().contains("Revoked"));
@@ -75,10 +83,65 @@ class VerificationIntegrationTest {
         }
     }
 
+    @Test void validCertificateCanBeDownloadedButExpiredOrRevokedCannot() throws Exception {
+        var db = db();
+        var repo = new CertificateRepository(db);
+        long course = ThreadLocalRandom.current().nextLong(1_000_000, 1_000_000_000);
+        LocalDate today = LocalDate.now();
+        var draft = new CertificateRepository.Certificate(UUID.randomUUID().toString(), course, 1, "cycle",
+                "Name <test>", "Right to Know", BigDecimal.ONE, "Instructor", "Department",
+                today.minusDays(1), today, null, null, null, false, null);
+        ByteArrayOutputStream image = new ByteArrayOutputStream();
+        ImageIO.write(new BufferedImage(10, 10, BufferedImage.TYPE_INT_RGB), "png", image);
+        byte[] pdf = CertificatePdf.render(draft,
+                new CertificateRepository.Branding("Department", image.toByteArray(), image.toByteArray()), false);
+        repo.insert(new CertificateRepository.Certificate(draft.number(), course, 1, "cycle", draft.studentName(),
+                draft.title(), draft.hours(), draft.instructor(), draft.department(), draft.completion(),
+                draft.expiration(), null, null, pdf, false, null));
+        String code = repo.verificationCode(draft.number());
+        VerificationServlet servlet = servlet(db);
+        var page = invoke(servlet, code);
+        assertTrue(page.body().toString().contains("href=\"?download=1\""));
+        assertTrue(page.body().toString().contains("/app/verification.css"));
+        assertTrue(page.body().toString().contains("Name &lt;test&gt;"));
+        assertEquals("no-referrer", page.headers().get("Referrer-Policy"));
+        var download = invoke(servlet, code, true);
+        assertEquals(200, download.status().get());
+        assertEquals("application/pdf", download.contentType().get());
+        assertEquals("attachment; filename=\"certificate.pdf\"", download.headers().get("Content-Disposition"));
+        assertEquals("no-store", download.headers().get("Cache-Control"));
+        assertEquals("noindex, nofollow", download.headers().get("X-Robots-Tag"));
+        try (var actual = Loader.loadPDF(download.bytes().toByteArray())) {
+            String text = new PDFTextStripper().getText(actual);
+            assertTrue(text.contains("Right to Know"));
+            assertTrue(text.contains("Name <test>"));
+            assertTrue(text.contains(code));
+        }
+        assertEquals(404, invoke(servlet, "AAAAAAAAAAAAAAAAAAAAAA", true).status().get());
+        assertEquals(404, invoke(servlet, "invalid", true).status().get());
+        try (Connection c = db.getConnection(); PreparedStatement s = c.prepareStatement(
+                "UPDATE issued_certificates SET expiration_date=? WHERE certificate_number=?")) {
+            s.setDate(1, java.sql.Date.valueOf(today.minusDays(1))); s.setString(2, draft.number());
+            s.executeUpdate();
+        }
+        assertTrue(invoke(servlet, code).body().toString().contains("Expired"));
+        assertFalse(invoke(servlet, code).body().toString().contains("?download=1"));
+        assertEquals(404, invoke(servlet, code, true).status().get());
+        try (Connection c = db.getConnection(); PreparedStatement s = c.prepareStatement(
+                "UPDATE issued_certificates SET expiration_date=? WHERE certificate_number=?")) {
+            s.setDate(1, java.sql.Date.valueOf(today.plusDays(1))); s.setString(2, draft.number());
+            s.executeUpdate();
+        }
+        assertTrue(repo.revoke(draft.number(), "Incorrect", "admin"));
+        assertTrue(invoke(servlet, code).body().toString().contains("Revoked"));
+        assertFalse(invoke(servlet, code).body().toString().contains("?download=1"));
+        assertEquals(404, invoke(servlet, code, true).status().get());
+    }
+
     @Test void verificationEndpointReturnsTooManyRequests() throws Exception {
         VerificationServlet servlet = servlet(db());
         for (int i = 0; i < 60; i++) assertEquals(404, invoke(servlet, "invalid").status().get());
-        var limited = invoke(servlet, "invalid");
+        var limited = invoke(servlet, "invalid", true);
         assertEquals(429, limited.status().get());
         assertEquals("noindex, nofollow", limited.headers().get("X-Robots-Tag"));
     }
@@ -145,21 +208,35 @@ class VerificationIntegrationTest {
         return servlet;
     }
 
-    private record Capture(AtomicInteger status, StringWriter body, Map<String, String> headers) {}
+    private record Capture(AtomicInteger status, StringWriter body, Map<String, String> headers,
+                           ByteArrayOutputStream bytes, java.util.concurrent.atomic.AtomicReference<String> contentType) {}
 
     private Capture invoke(VerificationServlet servlet, String code) throws Exception {
+        return invoke(servlet, code, false);
+    }
+
+    private Capture invoke(VerificationServlet servlet, String code, boolean download) throws Exception {
         var request = (HttpServletRequest) Proxy.newProxyInstance(getClass().getClassLoader(),
                 new Class<?>[] {HttpServletRequest.class}, (p, m, a) -> switch (m.getName()) {
                     case "getPathInfo" -> "/" + code;
                     case "getRemoteAddr" -> "127.0.0.1";
+                    case "getContextPath" -> "/app";
+                    case "getParameter" -> download && "download".equals(a[0]) ? "1" : null;
                     default -> null;
                 });
-        var result = new Capture(new AtomicInteger(200), new StringWriter(), new java.util.HashMap<>());
+        var result = new Capture(new AtomicInteger(200), new StringWriter(), new java.util.HashMap<>(),
+                new ByteArrayOutputStream(), new java.util.concurrent.atomic.AtomicReference<>());
         var response = (HttpServletResponse) Proxy.newProxyInstance(getClass().getClassLoader(),
                 new Class<?>[] {HttpServletResponse.class}, (p, m, a) -> switch (m.getName()) {
                     case "setStatus" -> { result.status().set((Integer) a[0]); yield null; }
                     case "setHeader" -> { result.headers().put((String) a[0], (String) a[1]); yield null; }
+                    case "setContentType" -> { result.contentType().set((String) a[0]); yield null; }
                     case "getWriter" -> new PrintWriter(result.body());
+                    case "getOutputStream" -> new ServletOutputStream() {
+                        @Override public void write(int b) { result.bytes().write(b); }
+                        @Override public boolean isReady() { return true; }
+                        @Override public void setWriteListener(WriteListener listener) {}
+                    };
                     default -> null;
                 });
         servlet.doGet(request, response);
